@@ -22,6 +22,7 @@ object StorageScanner {
     private const val PREFS_NAME = "storage_sensei_prefs"
     private const val KEY_SOURCES = "saved_sources_v1"
     private const val KEY_DARK_THEME = "dark_theme_v1"
+    private const val KEY_DYNAMIC_COLOR = "dynamic_color_v1"
     private const val MAX_SCAN_DEPTH = 32
     private const val PROGRESS_INTERVAL_MS = 120L
 
@@ -48,6 +49,18 @@ object StorageScanner {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_DARK_THEME, isDark)
+            .apply()
+    }
+
+    fun loadDynamicColor(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DYNAMIC_COLOR, true)
+    }
+
+    fun saveDynamicColor(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_DYNAMIC_COLOR, enabled)
             .apply()
     }
 
@@ -350,6 +363,21 @@ object StorageScanner {
 
                             filesScanned++
                             bytesIndexed += size
+                            if (filesScanned % 64 == 0) {
+                                val loopNow = System.currentTimeMillis()
+                                if (loopNow - lastProgressEmit >= PROGRESS_INTERVAL_MS) {
+                                    lastProgressEmit = loopNow
+                                    onProgress(
+                                        ScanProgress(
+                                            sourceName = rootName,
+                                            filesScanned = filesScanned,
+                                            foldersScanned = foldersScanned,
+                                            bytesIndexed = bytesIndexed,
+                                            currentFolder = relativePath,
+                                        )
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -463,9 +491,472 @@ object StorageScanner {
         )
     }
 
+    fun hasAllFilesAccess(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            context.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun createAllFilesAccessIntent(context: Context): Intent {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val pkgIntent = Intent(
+                android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}"),
+            )
+            if (pkgIntent.resolveActivity(context.packageManager) != null) return pkgIntent
+            return Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+        }
+        return Intent(
+            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}"),
+        )
+    }
+
+    fun toShareableUri(context: Context, file: FileEntry): Uri {
+        val parsed = Uri.parse(file.uriString)
+        if (parsed.scheme == "file") {
+            val rawFile = parsed.path?.let { File(it) }
+            if (rawFile != null && rawFile.exists()) {
+                val fpUri = runCatching {
+                    androidx.core.content.FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        rawFile,
+                    )
+                }.getOrNull()
+                if (fpUri != null) return fpUri
+            }
+        }
+        return parsed
+    }
+
+    /**
+     * Ultra-fast native File traversal across the entire phone storage volume (e.g. /storage/emulated/0)
+     * or an external SD/USB mount point. Uses canonical path cycle detection for symlink safety.
+     */
+    suspend fun scanDirectPath(
+        rootPath: String,
+        displayName: String,
+        isExternal: Boolean,
+        onProgress: (ScanProgress) -> Unit,
+    ): StorageScanResult = withContext(Dispatchers.IO) {
+        val rootDir = File(rootPath)
+        val rootAbs = rootDir.absolutePath.trimEnd('/')
+        val visitedCanonical = HashSet<String>(1024)
+        val allFiles = ArrayList<FileEntry>(4096)
+        val filesById = HashMap<String, FileEntry>(4096)
+        val folderBuilders = LinkedHashMap<String, MutableFolder>(512)
+
+        var filesScanned = 0
+        var foldersScanned = 0
+        var bytesIndexed = 0L
+        var skippedCount = 0
+        var lastProgressEmit = 0L
+
+        suspend fun walk(dir: File, parentId: String?, depth: Int): String? {
+            currentCoroutineContext().ensureActive()
+            if (depth > MAX_SCAN_DEPTH) return null
+            val canonical = runCatching { dir.canonicalPath }.getOrNull() ?: dir.absolutePath
+            if (!visitedCanonical.add(canonical)) return null
+
+            val absPath = dir.absolutePath.trimEnd('/')
+            val relPath = if (absPath == rootAbs) "" else absPath.removePrefix("$rootAbs/")
+            val name = if (absPath == rootAbs) displayName else dir.name.ifBlank { absPath }
+
+            foldersScanned++
+            val builder = MutableFolder(
+                id = absPath,
+                documentId = absPath,
+                uriString = Uri.fromFile(dir).toString(),
+                name = name,
+                relativePath = relPath,
+                parentId = parentId,
+                depth = depth,
+            )
+            folderBuilders[absPath] = builder
+
+            val now = System.currentTimeMillis()
+            if (now - lastProgressEmit >= PROGRESS_INTERVAL_MS) {
+                lastProgressEmit = now
+                onProgress(
+                    ScanProgress(
+                        sourceName = displayName,
+                        filesScanned = filesScanned,
+                        foldersScanned = foldersScanned,
+                        bytesIndexed = bytesIndexed,
+                        currentFolder = relPath.ifEmpty { displayName },
+                    )
+                )
+            }
+
+            val children = try {
+                dir.listFiles()
+            } catch (_: SecurityException) {
+                skippedCount++
+                null
+            } catch (_: Exception) {
+                skippedCount++
+                null
+            } ?: return absPath
+
+            val subDirs = ArrayList<File>()
+            for (child in children) {
+                currentCoroutineContext().ensureActive()
+                if (child.isDirectory) {
+                    subDirs.add(child)
+                } else if (child.isFile) {
+                    val childAbs = child.absolutePath
+                    val childRel = childAbs.removePrefix("$rootAbs/")
+                    val childName = child.name.ifBlank { "Unnamed" }
+                    val size = child.length().coerceAtLeast(0L)
+                    val lastMod = child.lastModified()
+                    val mime = android.webkit.MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(FormatUtils.fileExtension(childName))
+                        ?: "application/octet-stream"
+                    val category = FormatUtils.classifyFile(childName, mime)
+
+                    val entry = FileEntry(
+                        id = childAbs,
+                        documentId = childAbs,
+                        uriString = Uri.fromFile(child).toString(),
+                        name = childName,
+                        mimeType = mime,
+                        sizeBytes = size,
+                        lastModified = lastMod,
+                        category = category,
+                        parentFolderId = absPath,
+                        relativePath = childRel,
+                        canDelete = true,
+                    )
+                    allFiles.add(entry)
+                    filesById[entry.id] = entry
+                    builder.childFileIds.add(entry.id)
+                    builder.directFileCount++
+                    builder.totalBytes += size
+                    builder.categoryBytes[category] = (builder.categoryBytes[category] ?: 0L) + size
+
+                    filesScanned++
+                    bytesIndexed += size
+                    if (filesScanned % 128 == 0) {
+                        val loopNow = System.currentTimeMillis()
+                        if (loopNow - lastProgressEmit >= PROGRESS_INTERVAL_MS) {
+                            lastProgressEmit = loopNow
+                            onProgress(
+                                ScanProgress(
+                                    sourceName = displayName,
+                                    filesScanned = filesScanned,
+                                    foldersScanned = foldersScanned,
+                                    bytesIndexed = bytesIndexed,
+                                    currentFolder = relPath.ifEmpty { displayName },
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            for (sub in subDirs) {
+                val subId = walk(sub, absPath, depth + 1)
+                if (subId != null) {
+                    builder.childFolderIds.add(subId)
+                    builder.directFolderCount++
+                }
+            }
+            return absPath
+        }
+
+        val rootFolderId = walk(rootDir, null, 0) ?: rootAbs
+
+        finalizeDirectScanResult(
+            rootFolderId = rootFolderId,
+            sourceUri = "file://$rootAbs",
+            displayName = displayName,
+            isExternal = isExternal,
+            folderBuilders = folderBuilders,
+            allFiles = allFiles,
+            filesById = filesById,
+            filesScanned = filesScanned,
+            foldersScanned = foldersScanned,
+            bytesIndexed = bytesIndexed,
+            skippedCount = skippedCount,
+            onProgress = onProgress,
+        )
+    }
+
+    sealed interface ShizukuScanOutcome {
+        data class Success(val result: StorageScanResult) : ShizukuScanOutcome
+        data class Failed(val reason: String) : ShizukuScanOutcome
+    }
+
+    /**
+     * Privileged whole-phone scan using Shizuku's UserService chunked native File traversal.
+     * Avoids GNU/toybox `find -printf` incompatibilities and Binder 1 MB TransactionTooLargeException.
+     */
+    suspend fun scanWholePhoneViaShizuku(
+        rootPath: String,
+        displayName: String,
+        isExternal: Boolean,
+        onProgress: (ScanProgress) -> Unit,
+    ): ShizukuScanOutcome = withContext(Dispatchers.IO) {
+        if (!com.example.shizuku.ShizukuManager.status.value.isReady) {
+            return@withContext ShizukuScanOutcome.Failed("Shizuku service is not ready yet.")
+        }
+        val rootAbs = rootPath.trimEnd('/')
+        onProgress(
+            ScanProgress(
+                sourceName = displayName,
+                currentFolder = "Starting Shizuku full-disk scan…",
+            )
+        )
+
+        val allFiles = ArrayList<FileEntry>(4096)
+        val filesById = HashMap<String, FileEntry>(4096)
+        val folderBuilders = LinkedHashMap<String, MutableFolder>(512)
+        var actualRoot = rootAbs
+        var rootResolved = false
+
+        fun ensureFolder(absPath: String): MutableFolder {
+            folderBuilders[absPath]?.let { return it }
+            val isRoot = absPath == actualRoot || absPath.length <= actualRoot.length
+            val parentPath = if (isRoot) null else absPath.substringBeforeLast('/', actualRoot).ifEmpty { actualRoot }
+            val parent = if (isRoot) null else ensureFolder(parentPath!!)
+            val depth = if (isRoot) 0 else parent!!.depth + 1
+            val relPath = if (isRoot) "" else absPath.removePrefix("$actualRoot/")
+            val name = if (isRoot) displayName else absPath.substringAfterLast('/')
+            val created = MutableFolder(
+                id = absPath,
+                documentId = absPath,
+                uriString = Uri.fromFile(File(absPath)).toString(),
+                name = name,
+                relativePath = relPath,
+                parentId = parent?.id,
+                depth = depth,
+            )
+            folderBuilders[absPath] = created
+            if (parent != null) {
+                parent.childFolderIds.add(absPath)
+                parent.directFolderCount++
+            }
+            return created
+        }
+
+        ensureFolder(actualRoot)
+        var filesScanned = 0
+        var bytesIndexed = 0L
+        var lastProgressEmit = 0L
+
+        val outcome = com.example.shizuku.ShizukuManager.scanDirectoryChunked(rootAbs) { chunk ->
+            chunk.lineSequence().forEach { line ->
+                currentCoroutineContext().ensureActive()
+                if (line.isBlank()) return@forEach
+                val parts = line.split('\t', limit = 4)
+                if (parts.size != 4) return@forEach
+                val kind = parts[0]
+                val size = parts[1].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                val modMillis = parts[2].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                val itemPath = parts[3].trimEnd('/')
+                if (itemPath.isBlank()) return@forEach
+
+                // Adapt seamlessly if Shizuku resolved a primary storage alias (/sdcard, /storage/self/primary, etc.)
+                if (!rootResolved) {
+                    rootResolved = true
+                    if (!itemPath.startsWith(actualRoot)) {
+                        val altRoot = listOf("/sdcard", "/storage/self/primary", "/storage/emulated/0")
+                            .firstOrNull { itemPath == it || itemPath.startsWith("$it/") }
+                            ?: if (kind == "D") itemPath else itemPath.substringBeforeLast('/')
+                        if (altRoot.isNotBlank()) {
+                            actualRoot = altRoot
+                            folderBuilders.clear()
+                            ensureFolder(actualRoot)
+                        }
+                    }
+                }
+                if (itemPath != actualRoot && !itemPath.startsWith("$actualRoot/")) return@forEach
+
+                if (kind == "D") {
+                    ensureFolder(itemPath)
+                } else if (kind == "F") {
+                    val parentPath = itemPath.substringBeforeLast('/', actualRoot).ifEmpty { actualRoot }
+                    val parent = ensureFolder(parentPath)
+                    val fileName = itemPath.substringAfterLast('/')
+                    val relPath = itemPath.removePrefix("$actualRoot/")
+                    val mime = android.webkit.MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(FormatUtils.fileExtension(fileName))
+                        ?: "application/octet-stream"
+                    val category = FormatUtils.classifyFile(fileName, mime)
+
+                    val entry = FileEntry(
+                        id = itemPath,
+                        documentId = itemPath,
+                        uriString = Uri.fromFile(File(itemPath)).toString(),
+                        name = fileName,
+                        mimeType = mime,
+                        sizeBytes = size,
+                        lastModified = modMillis,
+                        category = category,
+                        parentFolderId = parent.id,
+                        relativePath = relPath,
+                        canDelete = true,
+                    )
+                    allFiles.add(entry)
+                    filesById[entry.id] = entry
+                    parent.childFileIds.add(entry.id)
+                    parent.directFileCount++
+                    parent.totalBytes += size
+                    parent.categoryBytes[category] = (parent.categoryBytes[category] ?: 0L) + size
+
+                    filesScanned++
+                    bytesIndexed += size
+                }
+            }
+
+            val now = System.currentTimeMillis()
+            if (now - lastProgressEmit >= PROGRESS_INTERVAL_MS) {
+                lastProgressEmit = now
+                onProgress(
+                    ScanProgress(
+                        sourceName = displayName,
+                        filesScanned = filesScanned,
+                        foldersScanned = folderBuilders.size,
+                        bytesIndexed = bytesIndexed,
+                        currentFolder = folderBuilders.values.lastOrNull()?.relativePath?.ifEmpty { displayName } ?: displayName,
+                    )
+                )
+            }
+            true
+        }
+
+        if (!outcome.ok) {
+            return@withContext ShizukuScanOutcome.Failed(outcome.error ?: "Shizuku scan failed.")
+        }
+
+        if (filesScanned == 0 && folderBuilders.size <= 1) {
+            return@withContext ShizukuScanOutcome.Failed(
+                "Shizuku connected, but $actualRoot returned no readable entries."
+            )
+        }
+
+        ShizukuScanOutcome.Success(
+            finalizeDirectScanResult(
+                rootFolderId = actualRoot,
+                sourceUri = "shizuku://$actualRoot",
+                displayName = displayName,
+                isExternal = isExternal,
+                folderBuilders = folderBuilders,
+                allFiles = allFiles,
+                filesById = filesById,
+                filesScanned = filesScanned,
+                foldersScanned = folderBuilders.size,
+                bytesIndexed = bytesIndexed,
+                skippedCount = 0,
+                onProgress = onProgress,
+            )
+        )
+    }
+
+    private fun finalizeDirectScanResult(
+        rootFolderId: String,
+        sourceUri: String,
+        displayName: String,
+        isExternal: Boolean,
+        folderBuilders: Map<String, MutableFolder>,
+        allFiles: List<FileEntry>,
+        filesById: Map<String, FileEntry>,
+        filesScanned: Int,
+        foldersScanned: Int,
+        bytesIndexed: Long,
+        skippedCount: Int,
+        onProgress: (ScanProgress) -> Unit,
+    ): StorageScanResult {
+        val byDepthDesc = folderBuilders.values.sortedByDescending { it.depth }
+        for (folder in byDepthDesc) {
+            var totalBytes = folder.totalBytes
+            var recFiles = folder.directFileCount
+            var recFolders = folder.directFolderCount
+            val mergedCats = folder.categoryBytes.toMutableMap()
+            for (childId in folder.childFolderIds) {
+                val child = folderBuilders[childId] ?: continue
+                totalBytes += child.rolledBytes
+                recFiles += child.rolledFileCount
+                recFolders += child.rolledFolderCount
+                for ((cat, bytes) in child.rolledCategoryBytes) {
+                    mergedCats[cat] = (mergedCats[cat] ?: 0L) + bytes
+                }
+            }
+            folder.rolledBytes = totalBytes
+            folder.rolledFileCount = recFiles
+            folder.rolledFolderCount = recFolders
+            folder.rolledCategoryBytes = mergedCats
+        }
+
+        val immutableFolders = folderBuilders.mapValues { (_, mf) ->
+            FolderNode(
+                id = mf.id,
+                documentId = mf.documentId,
+                uriString = mf.uriString,
+                name = mf.name,
+                relativePath = mf.relativePath,
+                parentId = mf.parentId,
+                depth = mf.depth,
+                totalBytes = mf.rolledBytes,
+                directFileCount = mf.directFileCount,
+                recursiveFileCount = mf.rolledFileCount,
+                directFolderCount = mf.directFolderCount,
+                recursiveFolderCount = mf.rolledFolderCount,
+                categoryBytes = mf.rolledCategoryBytes,
+                childFolderIds = mf.childFolderIds.toList(),
+                childFileIds = mf.childFileIds.toList(),
+            )
+        }
+
+        val rootTotal = immutableFolders[rootFolderId]?.totalBytes ?: bytesIndexed
+        val scannedAt = System.currentTimeMillis()
+        val updatedSource = ScannedSource(
+            treeUri = sourceUri,
+            displayName = displayName,
+            isExternalVolume = isExternal,
+            lastScannedAt = scannedAt,
+            lastTotalBytes = rootTotal,
+            lastFileCount = allFiles.size,
+        )
+
+        onProgress(
+            ScanProgress(
+                sourceName = displayName,
+                filesScanned = filesScanned,
+                foldersScanned = foldersScanned,
+                bytesIndexed = bytesIndexed,
+                currentFolder = displayName,
+            )
+        )
+
+        return buildScanResult(
+            source = updatedSource,
+            rootFolderId = rootFolderId,
+            folders = immutableFolders,
+            files = allFiles,
+            filesById = filesById,
+            scannedAtMillis = scannedAt,
+            skippedCount = skippedCount,
+        )
+    }
+
     suspend fun deleteFile(context: Context, file: FileEntry): Boolean = withContext(Dispatchers.IO) {
+        val uri = Uri.parse(file.uriString)
+        if (uri.scheme == "file") {
+            val path = uri.path ?: return@withContext false
+            val directOk = runCatching { File(path).delete() }.getOrDefault(false)
+            if (directOk) return@withContext true
+            if (com.example.shizuku.ShizukuManager.status.value.isReady) {
+                return@withContext com.example.shizuku.ShizukuManager.deletePath(path)
+            }
+            return@withContext false
+        }
         runCatching {
-            DocumentsContract.deleteDocument(context.contentResolver, Uri.parse(file.uriString))
+            DocumentsContract.deleteDocument(context.contentResolver, uri)
         }.getOrDefault(false)
     }
 

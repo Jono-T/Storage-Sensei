@@ -139,4 +139,30 @@ class StorageSenseiUnitTest {
         assertEquals(1, updated.folders["root"]?.recursiveFileCount)
         assertTrue(updated.folders["sub"]?.categoryBytes?.isEmpty() == true)
     }
+
+    @Test
+    fun parseDiskStats_extractsTotalsAndPerAppMaps() {
+        val sample = """
+            App Size: 12000
+            App Data Size: 8000
+            App Cache Size: 2500
+            Photos Size: 5000
+            Videos Size: 9000
+            Audio Size: 1000
+            Downloads Size: 2000
+            System Size: 16000
+            Other Size: 500
+            Package Names: ["com.foo.bar", "com.baz.qux"]
+            App Sizes: [7000, 5000]
+            App Data Sizes: [5000, 3000]
+            Cache Sizes: [1500, 1000]
+        """.trimIndent()
+        val parsed = com.example.shizuku.ShizukuManager.parseDiskStats(sample)
+        assertEquals(12000L, parsed.appSizeBytes)
+        assertEquals(8000L, parsed.appDataBytes)
+        assertEquals(2500L, parsed.appCacheBytes)
+        assertEquals(16000L, parsed.systemBytes)
+        assertEquals(7000L, parsed.packageAppSizes["com.foo.bar"])
+        assertEquals(1000L, parsed.packageCacheSizes["com.baz.qux"])
+    }
 }

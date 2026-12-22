@@ -2,13 +2,38 @@
     <string name="app_name">Storage Sensei</string>
 
     <!-- Navigation Tabs -->
+    <string name="tab_home">Home</string>
     <string name="tab_map">Map</string>
     <string name="tab_files">Files</string>
     <string name="tab_folders">Folders</string>
     <string name="tab_types">Types</string>
 
+    <!-- Primary Storage Content -->
+    <string name="storage_content_header">Storage content</string>
+    <string name="primary_storage_label">Primary storage</string>
+    <string name="content_apps">Apps</string>
+    <string name="content_apps_desc">Space occupied by installed apps and their data (i.e. application files, data and caches).</string>
+    <string name="content_user_files">User files</string>
+    <string name="content_user_files_desc">Captured pictures, recorded videos or downloaded data. Any data that doesn\'t belong to a specific app.</string>
+    <string name="content_system_data">System data</string>
+    <string name="content_system_data_desc">System apps and system data. Apps and data from other users, if several user accounts are set on this device.</string>
+
+    <!-- Sensei Tools -->
+    <string name="tools_header">Tools</string>
+    <string name="tool_corpse_finder">CorpseFinder</string>
+    <string name="tool_corpse_finder_desc">Data belonging to already removed apps.</string>
+    <string name="tool_system_cleaner">SystemCleaner</string>
+    <string name="tool_system_cleaner_desc">Superfluous data that doesn\'t belong to any specific app.</string>
+    <string name="tool_app_cleaner">AppCleaner</string>
+    <string name="tool_app_cleaner_desc">Expendable data belonging to specific apps.</string>
+    <string name="tool_deduplicator">Deduplicator</string>
+    <string name="tool_deduplicator_desc">Find duplicate data on your device.</string>
+    <string name="tool_app_control">AppControl</string>
+    <string name="tool_app_control_desc">Apps installed on your device.</string>
+    <string name="action_toggle_material_you">Toggle Material You colors</string>
+
     <!-- Actions & CTAs -->
-    <string name="action_scan_folder">Scan Folder or Drive</string>
+    <string name="action_scan_folder">Scan Whole Phone</string>
     <string name="action_add_source">Add Drive</string>
     <string name="action_rescan">Rescan</string>
     <string name="action_cancel">Cancel</string>
@@ -31,9 +56,9 @@
     <string name="action_reveal_folder">In Folder</string>
 
     <!-- Empty & Onboarding -->
-    <string name="empty_title">See where every byte lives</string>
-    <string name="empty_subtitle">Pick your phone storage, an SD card, or a USB drive to map file sizes, browse heavy folders, and filter by type — completely on device with zero broad permissions.</string>
-    <string name="privacy_note">Uses Android Storage Access Framework. Nothing leaves your device.</string>
+    <string name="empty_title">Scan your entire phone</string>
+    <string name="empty_subtitle">Grant All Files Access or connect Shizuku to automatically map every file, folder, and drive on your device — completely on device.</string>
+    <string name="privacy_note">All scanning runs locally on your device. Nothing leaves your phone.</string>
     <string name="volumes_header">Device Volumes</string>
     <string name="saved_sources_header">Scanned Locations</string>
     <string name="internal_storage_label">Internal Storage</string>

@@ -3,6 +3,7 @@ package com.example
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -29,21 +30,23 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.PieChart
+import androidx.compose.material.icons.outlined.SpaceDashboard
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PieChart
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SpaceDashboard
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -72,23 +75,34 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.FileEntry
 import com.example.data.FormatUtils
 import com.example.data.StorageScanner
 import com.example.data.StorageVolumeInfo
+import com.example.shizuku.ShizukuManager
 import com.example.ui.AppTab
 import com.example.ui.MainUiState
 import com.example.ui.ScanState
+import com.example.ui.SenseiTool
 import com.example.ui.StorageViewModel
 import com.example.ui.components.DeleteFileConfirmDialog
 import com.example.ui.components.FileInspectorSheet
 import com.example.ui.components.OnboardingEmptyView
 import com.example.ui.components.ScanningOverlayBanner
+import com.example.ui.screens.AppCleanerScreen
+import com.example.ui.screens.AppControlScreen
+import com.example.ui.screens.CorpseFinderScreen
+import com.example.ui.screens.DeduplicatorScreen
 import com.example.ui.screens.FilesScreen
 import com.example.ui.screens.FoldersScreen
+import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.MapScreen
+import com.example.ui.screens.SystemCleanerScreen
 import com.example.ui.screens.TypesScreen
 import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataSmall
@@ -103,7 +117,10 @@ class MainActivity : ComponentActivity() {
             val vm: StorageViewModel = viewModel()
             val uiState by vm.uiState.collectAsStateWithLifecycle()
 
-            StorageSenseiTheme(darkTheme = uiState.isDarkTheme) {
+            StorageSenseiTheme(
+                darkTheme = uiState.isDarkTheme,
+                dynamicColor = uiState.isDynamicColor,
+            ) {
                 StorageSenseiApp(
                     uiState = uiState,
                     viewModel = vm,
@@ -122,6 +139,7 @@ private data class NavDestination(
 )
 
 private val navDestinations = listOf(
+    NavDestination(AppTab.HOME, R.string.tab_home, Icons.Rounded.SpaceDashboard, Icons.Outlined.SpaceDashboard, "nav_home"),
     NavDestination(AppTab.MAP, R.string.tab_map, Icons.Rounded.GridView, Icons.Outlined.GridView, "nav_map"),
     NavDestination(AppTab.FILES, R.string.tab_files, Icons.Rounded.Description, Icons.Outlined.Description, "nav_files"),
     NavDestination(AppTab.FOLDERS, R.string.tab_folders, Icons.Rounded.Folder, Icons.Outlined.Folder, "nav_folders"),
@@ -134,9 +152,20 @@ private fun StorageSenseiApp(
     viewModel: StorageViewModel,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val palette = LocalSenseiPalette.current
+
+    // Refresh Shizuku & Usage Access state whenever returning from Settings/Shizuku
+    LaunchedEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onResumeRefresh()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+    }
 
     LaunchedEffect(viewModel) {
         viewModel.messages.collect { message ->
@@ -164,23 +193,48 @@ private fun StorageSenseiApp(
     }
 
     val launchAnyFolderPicker: () -> Unit = {
-        runCatching {
-            genericTreeLauncher.launch(null)
-        }.onFailure {
+        runCatching { genericTreeLauncher.launch(null) }.onFailure {
             scope.launch { snackbarHostState.showSnackbar("No folder picker available on this device.") }
         }
     }
 
-    val launchVolumePicker: (StorageVolumeInfo) -> Unit = { volume ->
-        val intent = StorageScanner.createVolumeTreeIntent(context, volume)
-        if (intent != null) {
+    val legacyStoragePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        viewModel.onResumeRefresh()
+        if (granted) {
+            viewModel.scanWholePhone()
+        } else {
+            scope.launch { snackbarHostState.showSnackbar("Storage permission is needed to scan the whole phone.") }
+        }
+    }
+
+    val requestFullPhoneAccess: (StorageVolumeInfo?) -> Unit = { volume ->
+        if (uiState.shizukuStatus.isReady || uiState.hasAllFilesAccess) {
+            viewModel.scanWholePhone(volume)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching {
-                volumeTreeLauncher.launch(intent)
+                context.startActivity(StorageScanner.createAllFilesAccessIntent(context))
             }.onFailure {
-                launchAnyFolderPicker()
+                scope.launch { snackbarHostState.showSnackbar("Could not open All Files Access settings.") }
             }
         } else {
-            launchAnyFolderPicker()
+            legacyStoragePermissionLauncher.launch(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+
+    val launchVolumePicker: (StorageVolumeInfo) -> Unit = { volume ->
+        if ((uiState.shizukuStatus.isReady || uiState.hasAllFilesAccess) && volume.path != null) {
+            viewModel.scanWholePhone(volume)
+        } else if (volume.isPrimary) {
+            requestFullPhoneAccess(volume)
+        } else {
+            val intent = StorageScanner.createVolumeTreeIntent(context, volume)
+            if (intent != null) {
+                runCatching { volumeTreeLauncher.launch(intent) }.onFailure { launchAnyFolderPicker() }
+            } else {
+                launchAnyFolderPicker()
+            }
         }
     }
 
@@ -192,9 +246,47 @@ private fun StorageSenseiApp(
         }
     }
 
+    val openUsageAccess: () -> Unit = {
+        runCatching {
+            context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        }.onFailure {
+            scope.launch { snackbarHostState.showSnackbar("Could not open Usage Access settings.") }
+        }
+    }
+
+    val openAppInfo: (String) -> Unit = { pkg ->
+        runCatching {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", pkg, null)
+            }
+            context.startActivity(intent)
+        }
+    }
+
+    val launchApp: (String) -> Unit = { pkg ->
+        val intent = context.packageManager.getLaunchIntentForPackage(pkg)
+        if (intent != null) {
+            runCatching { context.startActivity(intent) }
+        } else {
+            scope.launch { snackbarHostState.showSnackbar("Cannot launch $pkg.") }
+        }
+    }
+
+    val uninstallApp: (String) -> Unit = { pkg ->
+        if (uiState.shizukuStatus.isReady) {
+            viewModel.uninstallAppViaShizuku(pkg)
+        } else {
+            runCatching {
+                val intent = Intent(Intent.ACTION_DELETE, Uri.fromParts("package", pkg, null))
+                context.startActivity(intent)
+            }
+        }
+    }
+
     val openFile: (FileEntry) -> Unit = { file ->
+        val shareUri = StorageScanner.toShareableUri(context, file)
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(Uri.parse(file.uriString), file.mimeType.ifBlank { "*/*" })
+            setDataAndType(shareUri, file.mimeType.ifBlank { "*/*" })
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         runCatching {
@@ -205,9 +297,10 @@ private fun StorageSenseiApp(
     }
 
     val shareFile: (FileEntry) -> Unit = { file ->
+        val shareUri = StorageScanner.toShareableUri(context, file)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = file.mimeType.ifBlank { "*/*" }
-            putExtra(Intent.EXTRA_STREAM, Uri.parse(file.uriString))
+            putExtra(Intent.EXTRA_STREAM, shareUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         runCatching {
@@ -232,7 +325,7 @@ private fun StorageSenseiApp(
                         tonalElevation = 0.dp,
                     ) {
                         navDestinations.forEach { dest ->
-                            val selected = uiState.activeTab == dest.tab
+                            val selected = uiState.activeTool == null && uiState.activeTab == dest.tab
                             NavigationBarItem(
                                 selected = selected,
                                 onClick = { viewModel.selectTab(dest.tab) },
@@ -250,7 +343,7 @@ private fun StorageSenseiApp(
                                     )
                                 },
                                 colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
                                     selectedTextColor = MaterialTheme.colorScheme.primary,
                                     indicatorColor = MaterialTheme.colorScheme.primaryContainer,
                                     unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -275,7 +368,7 @@ private fun StorageSenseiApp(
                     ) {
                         Spacer(modifier = Modifier.weight(0.2f))
                         navDestinations.forEach { dest ->
-                            val selected = uiState.activeTab == dest.tab
+                            val selected = uiState.activeTool == null && uiState.activeTab == dest.tab
                             NavigationRailItem(
                                 selected = selected,
                                 onClick = { viewModel.selectTab(dest.tab) },
@@ -287,7 +380,7 @@ private fun StorageSenseiApp(
                                 },
                                 label = { Text(stringResource(dest.labelRes)) },
                                 colors = NavigationRailItemDefaults.colors(
-                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
                                     selectedTextColor = MaterialTheme.colorScheme.primary,
                                     indicatorColor = MaterialTheme.colorScheme.primaryContainer,
                                     unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -302,19 +395,21 @@ private fun StorageSenseiApp(
                 }
 
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                    // Precision header bar
-                    TopHeaderBar(
-                        activeSourceName = uiState.activeResult?.source?.displayName,
-                        activeSourceSize = uiState.activeResult?.totalBytes,
-                        isScanning = uiState.scanState is ScanState.Scanning,
-                        hasActiveResult = uiState.activeResult != null,
-                        isDarkTheme = uiState.isDarkTheme,
-                        onAddFolder = launchAnyFolderPicker,
-                        onRescan = viewModel::rescanActiveSource,
-                        onToggleTheme = viewModel::toggleTheme,
-                    )
+                    if (uiState.activeTool == null) {
+                        TopHeaderBar(
+                            activeSourceName = uiState.activeResult?.source?.displayName,
+                            activeSourceSize = uiState.activeResult?.totalBytes,
+                            isScanning = uiState.scanState is ScanState.Scanning,
+                            hasActiveResult = uiState.activeResult != null,
+                            isDarkTheme = uiState.isDarkTheme,
+                            isDynamicColor = uiState.isDynamicColor,
+                            onAddFolder = launchAnyFolderPicker,
+                            onRescan = viewModel::rescanActiveSource,
+                            onToggleTheme = viewModel::toggleTheme,
+                            onToggleDynamicColor = viewModel::toggleDynamicColor,
+                        )
+                    }
 
-                    // Live scan progress banner
                     AnimatedVisibility(
                         visible = uiState.scanState is ScanState.Scanning,
                         enter = fadeIn(),
@@ -329,27 +424,123 @@ private fun StorageSenseiApp(
                         }
                     }
 
-                    // Main content area
-                    val activeResult = uiState.activeResult
-                    if (activeResult == null) {
-                        OnboardingEmptyView(
-                            volumes = uiState.volumes,
-                            savedSources = uiState.savedSources,
-                            onScanAnyFolder = launchAnyFolderPicker,
-                            onAnalyzeVolume = launchVolumePicker,
-                            onSelectSavedSource = viewModel::selectSavedSource,
-                            onRemoveSavedSource = viewModel::removeSavedSource,
-                            onOpenSystemStorage = openSystemStorage,
-                            modifier = Modifier.weight(1f),
-                        )
+                    // Active Tool Sub-Screen OR Main Tab Content
+                    val tool = uiState.activeTool
+                    if (tool != null) {
+                        when (tool) {
+                            SenseiTool.CORPSE_FINDER -> CorpseFinderScreen(
+                                items = uiState.corpses,
+                                isScanning = uiState.isScanningCorpses,
+                                shizukuReady = uiState.shizukuStatus.isReady,
+                                hasSafScan = uiState.activeResult != null,
+                                onBack = { viewModel.closeTool() },
+                                onScan = viewModel::scanCorpses,
+                                onConnectShizuku = { ShizukuManager.requestPermissionOrConnect(context) },
+                                onPickFolder = launchAnyFolderPicker,
+                                onDeleteItem = viewModel::deleteCorpse,
+                                onDeleteAll = viewModel::deleteAllCorpses,
+                                modifier = Modifier.weight(1f),
+                            )
+                            SenseiTool.SYSTEM_CLEANER -> SystemCleanerScreen(
+                                items = uiState.junkItems,
+                                isScanning = uiState.isScanningJunk,
+                                shizukuReady = uiState.shizukuStatus.isReady,
+                                hasSafScan = uiState.activeResult != null,
+                                onBack = { viewModel.closeTool() },
+                                onScan = viewModel::scanSystemJunk,
+                                onConnectShizuku = { ShizukuManager.requestPermissionOrConnect(context) },
+                                onPickFolder = launchAnyFolderPicker,
+                                onDeleteItem = viewModel::deleteJunkItem,
+                                onCleanAll = viewModel::cleanJunkItems,
+                                modifier = Modifier.weight(1f),
+                            )
+                            SenseiTool.APP_CLEANER -> AppCleanerScreen(
+                                items = uiState.appCaches,
+                                isScanning = uiState.isScanningCaches,
+                                shizukuReady = uiState.shizukuStatus.isReady,
+                                hasUsageAccess = uiState.hasUsageAccess,
+                                onBack = { viewModel.closeTool() },
+                                onScan = viewModel::scanAppCaches,
+                                onConnectShizuku = { ShizukuManager.requestPermissionOrConnect(context) },
+                                onOpenUsageAccess = openUsageAccess,
+                                onTrimAllCaches = viewModel::trimAllCaches,
+                                onClearAppCache = { viewModel.clearAppCache(it.packageName) },
+                                onOpenAppInfo = openAppInfo,
+                                modifier = Modifier.weight(1f),
+                            )
+                            SenseiTool.DEDUPLICATOR -> DeduplicatorScreen(
+                                groups = uiState.duplicateGroups,
+                                isScanning = uiState.isScanningDuplicates,
+                                hasSafScan = uiState.activeResult != null,
+                                onBack = { viewModel.closeTool() },
+                                onScan = viewModel::scanDuplicates,
+                                onPickFolder = launchAnyFolderPicker,
+                                onInspectFile = viewModel::inspectFile,
+                                onDeleteDuplicate = viewModel::requestDeleteFile,
+                                modifier = Modifier.weight(1f),
+                            )
+                            SenseiTool.APP_CONTROL -> AppControlScreen(
+                                apps = uiState.installedApps,
+                                isLoading = uiState.isLoadingApps,
+                                shizukuReady = uiState.shizukuStatus.isReady,
+                                onBack = { viewModel.closeTool() },
+                                onRefresh = viewModel::loadInstalledApps,
+                                onLaunchApp = launchApp,
+                                onOpenAppInfo = openAppInfo,
+                                onForceStop = viewModel::forceStopApp,
+                                onClearCache = viewModel::clearAppCache,
+                                onUninstallApp = uninstallApp,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     } else {
                         Crossfade(
                             targetState = uiState.activeTab,
                             modifier = Modifier.weight(1f),
                             label = "tab_crossfade",
                         ) { tab ->
-                            when (tab) {
-                                AppTab.MAP -> MapScreen(
+                            val activeResult = uiState.activeResult
+                            when {
+                                tab == AppTab.HOME -> HomeScreen(
+                                    primaryStorage = uiState.primaryStorage,
+                                    volumes = uiState.volumes,
+                                    shizukuStatus = uiState.shizukuStatus,
+                                    hasUsageAccess = uiState.hasUsageAccess,
+                                    hasAllFilesAccess = uiState.hasAllFilesAccess,
+                                    corpseCount = uiState.corpses.size,
+                                    junkBytes = uiState.junkTotalBytes,
+                                    cacheBytes = uiState.cacheTotalBytes,
+                                    duplicateWastedBytes = uiState.duplicateWastedBytes,
+                                    installedAppCount = uiState.installedApps.size,
+                                    onShizukuAction = { ShizukuManager.requestPermissionOrConnect(context) },
+                                    onOpenUsageAccess = openUsageAccess,
+                                    onScanWholePhone = { requestFullPhoneAccess(null) },
+                                    onRefreshPrimary = {
+                                        viewModel.refreshPrimaryStorage()
+                                        if (uiState.hasAllFilesAccess || uiState.shizukuStatus.isReady) {
+                                            viewModel.scanWholePhone()
+                                        }
+                                    },
+                                    onOpenTool = viewModel::openTool,
+                                    onOpenUserFiles = {
+                                        if (activeResult != null) viewModel.selectTab(AppTab.FILES)
+                                        else requestFullPhoneAccess(null)
+                                    },
+                                    onOpenSystemStorage = openSystemStorage,
+                                    onAnalyzeVolume = launchVolumePicker,
+                                )
+
+                                activeResult == null -> OnboardingEmptyView(
+                                    volumes = uiState.volumes,
+                                    savedSources = uiState.savedSources,
+                                    onScanAnyFolder = { requestFullPhoneAccess(null) },
+                                    onAnalyzeVolume = launchVolumePicker,
+                                    onSelectSavedSource = viewModel::selectSavedSource,
+                                    onRemoveSavedSource = viewModel::removeSavedSource,
+                                    onOpenSystemStorage = openSystemStorage,
+                                )
+
+                                tab == AppTab.MAP -> MapScreen(
                                     result = activeResult,
                                     volumes = uiState.volumes,
                                     savedSources = uiState.savedSources,
@@ -373,7 +564,7 @@ private fun StorageSenseiApp(
                                     onJumpToInsight = viewModel::jumpToInsight,
                                 )
 
-                                AppTab.FILES -> FilesScreen(
+                                tab == AppTab.FILES -> FilesScreen(
                                     result = activeResult,
                                     searchQuery = uiState.fileSearchQuery,
                                     selectedCategory = uiState.fileCategoryFilter,
@@ -384,7 +575,7 @@ private fun StorageSenseiApp(
                                     onInspectFile = viewModel::inspectFile,
                                 )
 
-                                AppTab.FOLDERS -> FoldersScreen(
+                                tab == AppTab.FOLDERS -> FoldersScreen(
                                     result = activeResult,
                                     folderStack = uiState.folderStack,
                                     searchQuery = uiState.folderSearchQuery,
@@ -399,7 +590,7 @@ private fun StorageSenseiApp(
                                     onInspectFile = viewModel::inspectFile,
                                 )
 
-                                AppTab.TYPES -> TypesScreen(
+                                tab == AppTab.TYPES -> TypesScreen(
                                     result = activeResult,
                                     selectedCategoryDetail = uiState.selectedCategoryDetail,
                                     highlightedCategory = uiState.highlightedChartCategory,
@@ -418,7 +609,6 @@ private fun StorageSenseiApp(
         }
     }
 
-    // File Inspector Bottom Sheet
     val inspected = uiState.inspectedFile
     val activeResult = uiState.activeResult
     if (inspected != null && activeResult != null) {
@@ -435,7 +625,6 @@ private fun StorageSenseiApp(
         )
     }
 
-    // Delete Confirmation Dialog
     uiState.pendingDeleteFile?.let { file ->
         DeleteFileConfirmDialog(
             file = file,
@@ -453,14 +642,16 @@ private fun TopHeaderBar(
     isScanning: Boolean,
     hasActiveResult: Boolean,
     isDarkTheme: Boolean,
+    isDynamicColor: Boolean,
     onAddFolder: () -> Unit,
     onRescan: () -> Unit,
     onToggleTheme: () -> Unit,
+    onToggleDynamicColor: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 6.dp),
+            .padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -468,7 +659,6 @@ private fun TopHeaderBar(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.weight(1f),
         ) {
-            // Minimal geometric brand mark matching launcher icon
             Box(
                 modifier = Modifier
                     .size(34.dp)
@@ -533,6 +723,18 @@ private fun TopHeaderBar(
                     contentDescription = stringResource(R.string.action_scan_folder),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                IconButton(
+                    onClick = onToggleDynamicColor,
+                    modifier = Modifier.testTag("header_material_you_toggle"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Palette,
+                        contentDescription = stringResource(R.string.action_toggle_material_you),
+                        tint = if (isDynamicColor) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             IconButton(
                 onClick = onToggleTheme,

@@ -82,20 +82,10 @@ fun FileInspectorSheet(
                 .padding(bottom = 24.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(catColor.copy(alpha = 0.16f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = categoryIcon(file.category),
-                        contentDescription = stringResource(R.string.cd_file_category_icon),
-                        tint = catColor,
-                        modifier = Modifier.size(26.dp),
-                    )
-                }
+                FileThumbnail(
+                    file = file,
+                    size = 52.dp,
+                )
                 Spacer(modifier = Modifier.width(14.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(

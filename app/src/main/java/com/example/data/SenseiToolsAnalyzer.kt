@@ -1,0 +1,747 @@
+package com.example.data
+
+import android.app.AppOpsManager
+import android.app.usage.StorageStatsManager
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Process
+import android.os.StatFs
+import android.os.storage.StorageManager
+import com.example.shizuku.ShizukuManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
+import kotlin.coroutines.coroutineContext
+
+// ---------- Primary Storage Content ----------
+
+enum class DataSourceBadge {
+    EXACT_SHIZUKU,
+    USAGE_STATS,
+    ESTIMATED_LOCAL,
+}
+
+data class PrimaryStorageBreakdown(
+    val totalBytes: Long,
+    val freeBytes: Long,
+    val appsBytes: Long,
+    val userFilesBytes: Long,
+    val systemDataBytes: Long,
+    val appCodeBytes: Long,
+    val appDataBytes: Long,
+    val appCacheBytes: Long,
+    val source: DataSourceBadge,
+) {
+    val usedBytes: Long get() = (totalBytes - freeBytes).coerceAtLeast(0L)
+    val usedFraction: Float
+        get() = if (totalBytes > 0L) (usedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
+}
+
+// ---------- CorpseFinder ----------
+
+data class CorpseEntry(
+    val id: String,
+    val packageName: String,
+    val path: String,
+    val locationType: String, // "Android/data", "Android/obb", "Android/media"
+    val sizeBytes: Long,
+    val isShizukuPath: Boolean,
+    val safUriString: String? = null,
+)
+
+// ---------- SystemCleaner ----------
+
+enum class JunkType(val label: String) {
+    TEMP_FILE("Temporary Files"),
+    LOG_FILE("Log Files"),
+    THUMBNAIL_CACHE("Thumbnail Cache"),
+    EMPTY_FOLDER("Empty Folders"),
+    BACKUP_FILE("Old Backups"),
+    LEFTOVER_APK("Installer APKs"),
+    LOST_DIR("LOST.DIR"),
+}
+
+data class JunkItem(
+    val id: String,
+    val name: String,
+    val path: String,
+    val sizeBytes: Long,
+    val type: JunkType,
+    val isShizukuPath: Boolean,
+    val isDirectory: Boolean = false,
+    val safUriString: String? = null,
+)
+
+// ---------- AppCleaner ----------
+
+data class AppCacheItem(
+    val packageName: String,
+    val appLabel: String,
+    val cacheBytes: Long,
+    val externalCacheBytes: Long,
+    val isSystemApp: Boolean,
+)
+
+// ---------- Deduplicator ----------
+
+data class DuplicateGroup(
+    val hashKey: String,
+    val sizeBytes: Long,
+    val files: List<FileEntry>,
+) {
+    val wastedBytes: Long get() = sizeBytes * (files.size - 1).coerceAtLeast(0)
+}
+
+// ---------- AppControl ----------
+
+enum class AppControlSort(val label: String) {
+    SIZE_DESC("Total size"),
+    CACHE_DESC("Largest cache"),
+    NAME_ASC("Name (A–Z)"),
+    UPDATED_DESC("Recently updated"),
+}
+
+data class InstalledAppInfo(
+    val packageName: String,
+    val appLabel: String,
+    val versionName: String,
+    val isSystemApp: Boolean,
+    val isLaunchable: Boolean,
+    val codeBytes: Long,
+    val dataBytes: Long,
+    val cacheBytes: Long,
+    val lastUpdatedMillis: Long,
+) {
+    val totalBytes: Long get() = codeBytes + dataBytes + cacheBytes
+}
+
+object SenseiToolsAnalyzer {
+
+    fun hasUsageStatsPermission(context: Context): Boolean {
+        val appOps = context.getSystemService(AppOpsManager::class.java) ?: return false
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                context.packageName,
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            appOps.checkOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                context.packageName,
+            )
+        }
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    suspend fun computePrimaryStorageBreakdown(
+        context: Context,
+        scannedUserBytes: Long,
+    ): PrimaryStorageBreakdown = withContext(Dispatchers.IO) {
+        val (totalBytes, freeBytes) = readPrimaryTotals(context)
+        val usedBytes = (totalBytes - freeBytes).coerceAtLeast(0L)
+
+        // 1. Best accuracy: Shizuku dumpsys diskstats
+        if (ShizukuManager.status.value.isReady) {
+            val stats = ShizukuManager.fetchDiskStats()
+            if (stats != null && (stats.appSizeBytes > 0L || stats.systemBytes > 0L)) {
+                val appsTotal = stats.appSizeBytes + stats.appDataBytes + stats.appCacheBytes
+                val mediaAndDownloads = stats.photosBytes + stats.videosBytes + stats.audioBytes + stats.downloadsBytes + stats.otherBytes
+                val userFiles = maxOf(mediaAndDownloads, scannedUserBytes).coerceAtMost((usedBytes - appsTotal).coerceAtLeast(0L))
+                val systemData = if (stats.systemBytes > 0L) {
+                    maxOf(stats.systemBytes, (usedBytes - appsTotal - userFiles).coerceAtLeast(0L))
+                } else {
+                    (usedBytes - appsTotal - userFiles).coerceAtLeast(0L)
+                }
+                return@withContext PrimaryStorageBreakdown(
+                    totalBytes = totalBytes,
+                    freeBytes = freeBytes,
+                    appsBytes = appsTotal,
+                    userFilesBytes = userFiles,
+                    systemDataBytes = systemData,
+                    appCodeBytes = stats.appSizeBytes,
+                    appDataBytes = stats.appDataBytes,
+                    appCacheBytes = stats.appCacheBytes,
+                    source = DataSourceBadge.EXACT_SHIZUKU,
+                )
+            }
+        }
+
+        // 2. Second best: Android StorageStatsManager (when Usage Access granted)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && hasUsageStatsPermission(context)) {
+            val ssm = context.getSystemService(StorageStatsManager::class.java)
+            if (ssm != null) {
+                var code = 0L
+                var data = 0L
+                var cache = 0L
+                val pm = context.packageManager
+                val apps = runCatching { pm.getInstalledApplications(0) }.getOrDefault(emptyList())
+                val userHandle = Process.myUserHandle()
+                for (app in apps) {
+                    runCatching {
+                        val s = ssm.queryStatsForPackage(StorageManager.UUID_DEFAULT, app.packageName, userHandle)
+                        code += s.appBytes
+                        data += s.dataBytes
+                        cache += s.cacheBytes
+                    }
+                }
+                if (code > 0L || data > 0L) {
+                    val appsTotal = code + data
+                    val extStats = runCatching {
+                        ssm.queryExternalStatsForUser(StorageManager.UUID_DEFAULT, userHandle)
+                    }.getOrNull()
+                    val userFiles = maxOf(
+                        extStats?.let { it.imageBytes + it.videoBytes + it.audioBytes + it.totalBytes } ?: 0L,
+                        scannedUserBytes,
+                    ).coerceAtMost((usedBytes - appsTotal).coerceAtLeast(0L))
+                    val systemData = (usedBytes - appsTotal - userFiles).coerceAtLeast(0L)
+                    return@withContext PrimaryStorageBreakdown(
+                        totalBytes = totalBytes,
+                        freeBytes = freeBytes,
+                        appsBytes = appsTotal,
+                        userFilesBytes = userFiles,
+                        systemDataBytes = systemData,
+                        appCodeBytes = code,
+                        appDataBytes = (data - cache).coerceAtLeast(0L),
+                        appCacheBytes = cache,
+                        source = DataSourceBadge.USAGE_STATS,
+                    )
+                }
+            }
+        }
+
+        // 3. Zero-permission real local estimate from visible APKs + scanned user files + StatFs
+        val pm = context.packageManager
+        val visibleApps = runCatching { pm.getInstalledApplications(0) }.getOrDefault(emptyList())
+        var apkBytes = 0L
+        for (app in visibleApps) {
+            runCatching {
+                app.sourceDir?.let { apkBytes += File(it).length() }
+                app.splitSourceDirs?.forEach { apkBytes += File(it).length() }
+            }
+        }
+        val sysPartUsed = runCatching {
+            val s = StatFs(Environment.getRootDirectory().absolutePath)
+            (s.totalBytes - s.availableBytes).coerceAtLeast(0L)
+        }.getOrDefault(0L)
+
+        val userFiles = scannedUserBytes.coerceAtMost((usedBytes - apkBytes).coerceAtLeast(0L))
+        val systemData = maxOf(sysPartUsed, (usedBytes - apkBytes - userFiles).coerceAtLeast(0L))
+
+        PrimaryStorageBreakdown(
+            totalBytes = totalBytes,
+            freeBytes = freeBytes,
+            appsBytes = apkBytes,
+            userFilesBytes = userFiles,
+            systemDataBytes = systemData,
+            appCodeBytes = apkBytes,
+            appDataBytes = 0L,
+            appCacheBytes = 0L,
+            source = DataSourceBadge.ESTIMATED_LOCAL,
+        )
+    }
+
+    private fun readPrimaryTotals(context: Context): Pair<Long, Long> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ssm = context.getSystemService(StorageStatsManager::class.java)
+            if (ssm != null) {
+                val res = runCatching {
+                    ssm.getTotalBytes(StorageManager.UUID_DEFAULT) to ssm.getFreeBytes(StorageManager.UUID_DEFAULT)
+                }.getOrNull()
+                if (res != null && res.first > 0L) return res
+            }
+        }
+        return runCatching {
+            val stat = StatFs(Environment.getDataDirectory().absolutePath)
+            stat.totalBytes to stat.availableBytes
+        }.getOrDefault(0L to 0L)
+    }
+
+    // ---------- CorpseFinder ----------
+
+    suspend fun scanCorpses(
+        context: Context,
+        safResult: StorageScanResult?,
+    ): List<CorpseEntry> = withContext(Dispatchers.IO) {
+        val corpses = mutableListOf<CorpseEntry>()
+        val pmPackages = runCatching {
+            context.packageManager.getInstalledApplications(0).map { it.packageName }.toSet()
+        }.getOrDefault(emptySet())
+
+        if (ShizukuManager.status.value.isReady) {
+            val installed = ShizukuManager.listInstalledPackageSet() ?: pmPackages
+            val dirs = listOf(
+                "/storage/emulated/0/Android/data" to "Android/data",
+                "/storage/emulated/0/Android/obb" to "Android/obb",
+                "/storage/emulated/0/Android/media" to "Android/media",
+            )
+            for ((dirPath, label) in dirs) {
+                coroutineContext.ensureActive()
+                val raw = ShizukuManager.exec("for d in '$dirPath'/*; do [ -d \"\$d\" ] && du -sk \"\$d\" 2>/dev/null; done")
+                if (raw.isNullOrBlank()) continue
+                raw.lineSequence().forEach { line ->
+                    val parts = line.trim().split(Regex("\\s+"), limit = 2)
+                    if (parts.size == 2) {
+                        val kb = parts[0].toLongOrNull() ?: 0L
+                        val path = parts[1].trim()
+                        val pkg = path.substringAfterLast('/')
+                        if (looksLikePackageName(pkg) && pkg !in installed && pkg != "com.google.android.gms") {
+                            corpses.add(
+                                CorpseEntry(
+                                    id = "shz:$path",
+                                    packageName = pkg,
+                                    path = path,
+                                    locationType = label,
+                                    sizeBytes = kb * 1024L,
+                                    isShizukuPath = true,
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            return@withContext corpses.sortedByDescending { it.sizeBytes }
+        }
+
+        // Fallback: inspect scanned SAF folder tree if user scanned /Android/data, /obb, or root
+        if (safResult != null) {
+            for (folder in safResult.folders.values) {
+                val rel = folder.relativePath
+                val isAppContainer = rel.contains("Android/data/", ignoreCase = true) ||
+                    rel.contains("Android/obb/", ignoreCase = true) ||
+                    rel.contains("Android/media/", ignoreCase = true) ||
+                    (safResult.source.displayName in setOf("data", "obb", "media") && folder.depth == 1)
+                if (isAppContainer && looksLikePackageName(folder.name) && folder.name !in pmPackages) {
+                    val locType = when {
+                        rel.contains("obb", ignoreCase = true) -> "Android/obb"
+                        rel.contains("media", ignoreCase = true) -> "Android/media"
+                        else -> "Android/data"
+                    }
+                    corpses.add(
+                        CorpseEntry(
+                            id = "saf:${folder.id}",
+                            packageName = folder.name,
+                            path = rel.ifBlank { folder.name },
+                            locationType = locType,
+                            sizeBytes = folder.totalBytes,
+                            isShizukuPath = false,
+                            safUriString = folder.uriString,
+                        )
+                    )
+                }
+            }
+        }
+        corpses.sortedByDescending { it.sizeBytes }
+    }
+
+    private fun looksLikePackageName(name: String): Boolean {
+        return name.contains('.') &&
+            !name.startsWith('.') &&
+            !name.endsWith('.') &&
+            name.matches(Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$"))
+    }
+
+    // ---------- SystemCleaner ----------
+
+    suspend fun scanSystemJunk(
+        safResult: StorageScanResult?,
+    ): List<JunkItem> = withContext(Dispatchers.IO) {
+        val items = mutableListOf<JunkItem>()
+        val seenPaths = HashSet<String>()
+        val shizukuReady = ShizukuManager.status.value.isReady
+        val hasFullShizukuScan = safResult?.source?.treeUri?.startsWith("shizuku://") == true
+
+        // Fast path: reuse already-indexed full scan or SAF tree first
+        if (safResult != null) {
+            val isDirectOrShizuku = safResult.source.treeUri.startsWith("shizuku://") ||
+                safResult.source.treeUri.startsWith("file://")
+            for (file in safResult.files) {
+                val pathKey = if (isDirectOrShizuku) file.id else file.relativePath
+                val type = classifyJunkType(file.name, isDir = false)
+                if (type != null && seenPaths.add(pathKey)) {
+                    items.add(
+                        JunkItem(
+                            id = if (hasFullShizukuScan) "shz:${file.id}" else "saf:${file.id}",
+                            name = file.name,
+                            path = if (isDirectOrShizuku) file.id else file.relativePath,
+                            sizeBytes = file.sizeBytes,
+                            type = type,
+                            isShizukuPath = hasFullShizukuScan,
+                            safUriString = if (hasFullShizukuScan) null else file.uriString,
+                        )
+                    )
+                }
+            }
+            for (folder in safResult.folders.values) {
+                if (folder.id == safResult.rootFolderId) continue
+                val pathKey = if (isDirectOrShizuku) folder.id else folder.relativePath
+                if (pathKey.contains("/Android/data") || pathKey.contains("/Android/obb")) continue
+                val isEmpty = folder.recursiveFileCount == 0 && folder.directFolderCount == 0
+                val isThumb = folder.name.equals(".thumbnails", ignoreCase = true)
+                val isLost = folder.name.equals("LOST.DIR", ignoreCase = true)
+                val type = when {
+                    isThumb -> JunkType.THUMBNAIL_CACHE
+                    isLost -> JunkType.LOST_DIR
+                    isEmpty -> JunkType.EMPTY_FOLDER
+                    else -> null
+                }
+                if (type != null && seenPaths.add(pathKey)) {
+                    items.add(
+                        JunkItem(
+                            id = if (hasFullShizukuScan) "shz:${folder.id}" else "saf:${folder.id}",
+                            name = folder.name,
+                            path = if (isDirectOrShizuku) folder.id else folder.relativePath,
+                            sizeBytes = folder.totalBytes,
+                            type = type,
+                            isShizukuPath = hasFullShizukuScan,
+                            isDirectory = true,
+                            safUriString = if (hasFullShizukuScan) null else folder.uriString,
+                        )
+                    )
+                }
+            }
+        }
+
+        // If Shizuku is connected and we don't already have a full Shizuku scan,
+        // traverse via Shizuku's native chunked scanner (no toybox `find -printf` / `-empty` issues).
+        if (shizukuReady && !hasFullShizukuScan) {
+            var fileJunkCount = 0
+            val dirSet = LinkedHashSet<String>()
+            val nonEmptyDirs = HashSet<String>()
+            var resolvedRoot = "/storage/emulated/0"
+            var rootResolved = false
+            var earlyStopped = false
+            ShizukuManager.scanDirectoryChunked("/storage/emulated/0") { chunk ->
+                chunk.lineSequence().forEach { line ->
+                    coroutineContext.ensureActive()
+                    val parts = line.split('\t', limit = 4)
+                    if (parts.size != 4) return@forEach
+                    val kind = parts[0]
+                    val size = parts[1].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                    val path = parts[3].trimEnd('/')
+                    if (path.isBlank()) return@forEach
+                    if (!rootResolved && kind == "D") {
+                        resolvedRoot = path
+                        rootResolved = true
+                    }
+                    if (path.contains("/Android/data") || path.contains("/Android/obb")) return@forEach
+
+                    val parent = path.substringBeforeLast('/')
+                    if (path != resolvedRoot && parent.isNotBlank()) {
+                        nonEmptyDirs.add(parent)
+                    }
+
+                    if (kind == "D") {
+                        if (path != resolvedRoot && dirSet.size < 2000) {
+                            dirSet.add(path)
+                        }
+                    } else if (kind == "F" && fileJunkCount < 400) {
+                        val name = path.substringAfterLast('/')
+                        val type = classifyJunkType(name, isDir = false)
+                        if (type != null && seenPaths.add(path)) {
+                            fileJunkCount++
+                            items.add(
+                                JunkItem(
+                                    id = "shz:$path",
+                                    name = name,
+                                    path = path,
+                                    sizeBytes = size,
+                                    type = type,
+                                    isShizukuPath = true,
+                                )
+                            )
+                        }
+                    }
+                }
+                if (fileJunkCount >= 400) {
+                    earlyStopped = true
+                    false
+                } else {
+                    true
+                }
+            }
+
+            if (!earlyStopped) {
+                var emptyAdded = 0
+                for (dir in dirSet) {
+                    if (dir !in nonEmptyDirs && !dir.contains("/Android/") && emptyAdded < 120 && seenPaths.add(dir)) {
+                        emptyAdded++
+                        items.add(
+                            JunkItem(
+                                id = "shz:$dir",
+                                name = dir.substringAfterLast('/'),
+                                path = dir,
+                                sizeBytes = 0L,
+                                type = JunkType.EMPTY_FOLDER,
+                                isShizukuPath = true,
+                                isDirectory = true,
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Check .thumbnails and LOST.DIR sizes via standard POSIX `du -sk`
+            val specialDirs = listOf(
+                "$resolvedRoot/DCIM/.thumbnails" to JunkType.THUMBNAIL_CACHE,
+                "$resolvedRoot/Pictures/.thumbnails" to JunkType.THUMBNAIL_CACHE,
+                "$resolvedRoot/LOST.DIR" to JunkType.LOST_DIR,
+            )
+            for ((dir, type) in specialDirs) {
+                if (!seenPaths.add(dir)) continue
+                val du = ShizukuManager.exec("du -sk '$dir' 2>/dev/null")?.trim()
+                if (!du.isNullOrBlank()) {
+                    val kb = du.split(Regex("\\s+")).firstOrNull()?.toLongOrNull() ?: 0L
+                    if (kb > 0L) {
+                        items.add(
+                            JunkItem(
+                                id = "shz:$dir",
+                                name = dir.substringAfterLast('/'),
+                                path = dir,
+                                sizeBytes = kb * 1024L,
+                                type = type,
+                                isShizukuPath = true,
+                                isDirectory = true,
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        items.sortedWith(compareByDescending<JunkItem> { it.sizeBytes }.thenBy { it.name })
+    }
+
+    private fun classifyJunkType(name: String, isDir: Boolean): JunkType? {
+        if (isDir) return null
+        val ext = FormatUtils.fileExtension(name)
+        return when (ext) {
+            "tmp", "temp", "part", "crdownload" -> JunkType.TEMP_FILE
+            "log" -> JunkType.LOG_FILE
+            "bak", "old", "chk" -> JunkType.BACKUP_FILE
+            "apk", "xapk", "apks" -> JunkType.LEFTOVER_APK
+            else -> null
+        }
+    }
+
+    // ---------- AppCleaner ----------
+
+    suspend fun scanAppCaches(context: Context): List<AppCacheItem> = withContext(Dispatchers.IO) {
+        val pm = context.packageManager
+        val results = mutableListOf<AppCacheItem>()
+
+        if (ShizukuManager.status.value.isReady) {
+            val stats = ShizukuManager.fetchDiskStats()
+            val cacheMap = stats?.packageCacheSizes.orEmpty()
+            val extCacheOut = ShizukuManager.exec(
+                "for d in /storage/emulated/0/Android/data/*/cache; do [ -d \"\$d\" ] && du -sk \"\$d\" 2>/dev/null; done"
+            )
+            val extCacheMap = mutableMapOf<String, Long>()
+            extCacheOut?.lineSequence()?.forEach { line ->
+                val parts = line.trim().split(Regex("\\s+"), limit = 2)
+                if (parts.size == 2) {
+                    val kb = parts[0].toLongOrNull() ?: 0L
+                    val pkg = parts[1].removeSuffix("/cache").substringAfterLast('/')
+                    if (kb > 0L) extCacheMap[pkg] = kb * 1024L
+                }
+            }
+
+            val allPkgs = (cacheMap.keys + extCacheMap.keys).toSet()
+            for (pkg in allPkgs) {
+                val totalCache = cacheMap[pkg] ?: 0L
+                val extCache = extCacheMap[pkg] ?: 0L
+                if (totalCache <= 0L && extCache <= 0L) continue
+                val appInfo = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
+                val label = appInfo?.let { runCatching { pm.getApplicationLabel(it).toString() }.getOrNull() } ?: pkg
+                val isSystem = appInfo != null && (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                results.add(
+                    AppCacheItem(
+                        packageName = pkg,
+                        appLabel = label,
+                        cacheBytes = maxOf(totalCache, extCache),
+                        externalCacheBytes = extCache,
+                        isSystemApp = isSystem,
+                    )
+                )
+            }
+            return@withContext results.sortedByDescending { it.cacheBytes }
+        }
+
+        // UsageStatsManager fallback (without Shizuku)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && hasUsageStatsPermission(context)) {
+            val ssm = context.getSystemService(StorageStatsManager::class.java) ?: return@withContext emptyList()
+            val userHandle = Process.myUserHandle()
+            val apps = runCatching { pm.getInstalledApplications(0) }.getOrDefault(emptyList())
+            for (app in apps) {
+                val cache = runCatching {
+                    ssm.queryStatsForPackage(StorageManager.UUID_DEFAULT, app.packageName, userHandle).cacheBytes
+                }.getOrDefault(0L)
+                if (cache > 0L) {
+                    val label = runCatching { pm.getApplicationLabel(app).toString() }.getOrDefault(app.packageName)
+                    val isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    results.add(
+                        AppCacheItem(
+                            packageName = app.packageName,
+                            appLabel = label,
+                            cacheBytes = cache,
+                            externalCacheBytes = 0L,
+                            isSystemApp = isSystem,
+                        )
+                    )
+                }
+            }
+            return@withContext results.sortedByDescending { it.cacheBytes }
+        }
+
+        emptyList()
+    }
+
+    // ---------- Deduplicator (Fast 2-pass size -> partial hash -> full SHA-256) ----------
+
+    suspend fun findDuplicates(
+        context: Context,
+        safResult: StorageScanResult?,
+    ): List<DuplicateGroup> = withContext(Dispatchers.IO) {
+        if (safResult == null || safResult.files.isEmpty()) return@withContext emptyList()
+
+        // Pass 1: group by exact size (skips 0-byte and unique-size files instantly)
+        val sizeGroups = safResult.files
+            .filter { it.sizeBytes > 0L }
+            .groupBy { it.sizeBytes }
+            .filterValues { it.size >= 2 }
+
+        if (sizeGroups.isEmpty()) return@withContext emptyList()
+
+        val resolver = context.contentResolver
+        val finalGroups = mutableListOf<DuplicateGroup>()
+
+        for ((size, candidates) in sizeGroups) {
+            coroutineContext.ensureActive()
+            // Pass 2: fast partial hash of first 64 KB
+            val partialGroups = candidates.groupBy { file ->
+                hashStreamPrefix(resolver, file.uriString, limitBytes = 65_536)
+            }.filterKeys { it != null }.filterValues { it.size >= 2 }
+
+            // Pass 3: full SHA-256 only for files matching both size & first 64 KB
+            for ((_, partialMatches) in partialGroups) {
+                coroutineContext.ensureActive()
+                if (size <= 65_536L) {
+                    val firstKey = hashStreamPrefix(resolver, partialMatches.first().uriString, limitBytes = -1) ?: continue
+                    finalGroups.add(DuplicateGroup(hashKey = firstKey, sizeBytes = size, files = partialMatches))
+                } else {
+                    val fullGroups = partialMatches.groupBy { file ->
+                        hashStreamPrefix(resolver, file.uriString, limitBytes = -1)
+                    }.filterKeys { it != null }.filterValues { it.size >= 2 }
+
+                    for ((hash, dupes) in fullGroups) {
+                        if (hash != null) {
+                            finalGroups.add(DuplicateGroup(hashKey = hash, sizeBytes = size, files = dupes))
+                        }
+                    }
+                }
+            }
+        }
+
+        finalGroups.sortedByDescending { it.wastedBytes }
+    }
+
+    private fun hashStreamPrefix(
+        resolver: android.content.ContentResolver,
+        uriString: String,
+        limitBytes: Int,
+    ): String? {
+        return runCatching {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val parsed = Uri.parse(uriString)
+            val stream: InputStream? = if (parsed.scheme == "file") {
+                parsed.path?.let { java.io.FileInputStream(it) }
+            } else {
+                resolver.openInputStream(parsed)
+            }
+            stream?.use { input: InputStream ->
+                val buf = ByteArray(16_384)
+                var remaining = if (limitBytes > 0) limitBytes else Int.MAX_VALUE
+                while (remaining > 0) {
+                    val toRead = minOf(buf.size, remaining)
+                    val read = input.read(buf, 0, toRead)
+                    if (read <= 0) break
+                    digest.update(buf, 0, read)
+                    if (limitBytes > 0) remaining -= read
+                }
+            } ?: return null
+            digest.digest().joinToString("") { "%02x".format(it) }
+        }.getOrNull()
+    }
+
+    // ---------- AppControl ----------
+
+    suspend fun loadInstalledApps(context: Context): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
+        val pm = context.packageManager
+        val apps = runCatching { pm.getInstalledApplications(0) }.getOrDefault(emptyList())
+
+        val diskStats = if (ShizukuManager.status.value.isReady) {
+            ShizukuManager.fetchDiskStats()
+        } else {
+            null
+        }
+        val canUseUsageStats = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && hasUsageStatsPermission(context)
+        val ssm = if (canUseUsageStats) context.getSystemService(StorageStatsManager::class.java) else null
+        val userHandle = Process.myUserHandle()
+
+        val result = ArrayList<InstalledAppInfo>(apps.size)
+        for (app in apps) {
+            coroutineContext.ensureActive()
+            val pkg = app.packageName
+            val label = runCatching { pm.getApplicationLabel(app).toString() }.getOrDefault(pkg)
+            val pkgInfo = runCatching { pm.getPackageInfo(pkg, 0) }.getOrNull()
+            val version = pkgInfo?.versionName ?: "—"
+            val updated = pkgInfo?.lastUpdateTime ?: 0L
+            val isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            val launchable = pm.getLaunchIntentForPackage(pkg) != null
+
+            var code = diskStats?.packageAppSizes?.get(pkg) ?: 0L
+            var data = diskStats?.packageDataSizes?.get(pkg) ?: 0L
+            var cache = diskStats?.packageCacheSizes?.get(pkg) ?: 0L
+
+            if (code == 0L && data == 0L && ssm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    val s = ssm.queryStatsForPackage(StorageManager.UUID_DEFAULT, pkg, userHandle)
+                    code = s.appBytes
+                    data = (s.dataBytes - s.cacheBytes).coerceAtLeast(0L)
+                    cache = s.cacheBytes
+                }
+            }
+            if (code == 0L) {
+                runCatching {
+                    app.sourceDir?.let { code += File(it).length() }
+                    app.splitSourceDirs?.forEach { code += File(it).length() }
+                }
+            }
+
+            result.add(
+                InstalledAppInfo(
+                    packageName = pkg,
+                    appLabel = label,
+                    versionName = version,
+                    isSystemApp = isSystem,
+                    isLaunchable = launchable,
+                    codeBytes = code,
+                    dataBytes = data,
+                    cacheBytes = cache,
+                    lastUpdatedMillis = updated,
+                )
+            )
+        }
+
+        result.sortedByDescending { it.totalBytes }
+    }
+}
