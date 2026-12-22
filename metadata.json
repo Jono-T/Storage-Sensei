@@ -1,0 +1,6 @@
+{
+  "name": "Storage Sensei",
+  "description": "Analyze phone and external storage with an interactive treemap, size-sorted files, folder directory breakdown, and file type filters.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

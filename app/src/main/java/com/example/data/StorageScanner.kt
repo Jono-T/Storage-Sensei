@@ -1,0 +1,631 @@
+package com.example.data
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.StatFs
+import android.os.storage.StorageManager
+import android.provider.DocumentsContract
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+object StorageScanner {
+
+    private const val PREFS_NAME = "storage_sensei_prefs"
+    private const val KEY_SOURCES = "saved_sources_v1"
+    private const val KEY_DARK_THEME = "dark_theme_v1"
+    private const val MAX_SCAN_DEPTH = 32
+    private const val PROGRESS_INTERVAL_MS = 120L
+
+    private val childProjection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+        DocumentsContract.Document.COLUMN_SIZE,
+        DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        DocumentsContract.Document.COLUMN_FLAGS,
+    )
+
+    private val rootProjection = arrayOf(
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+    )
+
+    fun loadDarkTheme(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DARK_THEME, true)
+    }
+
+    fun saveDarkTheme(context: Context, isDark: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_DARK_THEME, isDark)
+            .apply()
+    }
+
+    fun loadSavedSources(context: Context): List<ScannedSource> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_SOURCES, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    add(
+                        ScannedSource(
+                            treeUri = obj.getString("treeUri"),
+                            displayName = obj.optString("displayName", "Storage"),
+                            isExternalVolume = obj.optBoolean("isExternalVolume", false),
+                            lastScannedAt = obj.optLong("lastScannedAt", 0L),
+                            lastTotalBytes = obj.optLong("lastTotalBytes", 0L),
+                            lastFileCount = obj.optInt("lastFileCount", 0),
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveSources(context: Context, sources: List<ScannedSource>) {
+        val arr = JSONArray()
+        sources.forEach { src ->
+            arr.put(
+                JSONObject().apply {
+                    put("treeUri", src.treeUri)
+                    put("displayName", src.displayName)
+                    put("isExternalVolume", src.isExternalVolume)
+                    put("lastScannedAt", src.lastScannedAt)
+                    put("lastTotalBytes", src.lastTotalBytes)
+                    put("lastFileCount", src.lastFileCount)
+                }
+            )
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SOURCES, arr.toString())
+            .apply()
+    }
+
+    fun createVolumeTreeIntent(context: Context, volumeInfo: StorageVolumeInfo): Intent? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val storageManager = context.getSystemService(StorageManager::class.java)
+            val matched = storageManager?.storageVolumes?.firstOrNull { vol ->
+                val volId = if (vol.isPrimary) "primary" else (vol.uuid ?: vol.getDescription(context))
+                volId == volumeInfo.id
+            }
+            if (matched != null) {
+                return matched.createOpenDocumentTreeIntent()
+            }
+        }
+        return Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+    }
+
+    fun detectStorageVolumes(context: Context): List<StorageVolumeInfo> {
+        val volumes = mutableListOf<StorageVolumeInfo>()
+        val seenIds = mutableSetOf<String>()
+
+        val storageManager = context.getSystemService(StorageManager::class.java)
+        val systemVolumes = storageManager?.storageVolumes.orEmpty()
+
+        for (vol in systemVolumes) {
+            val state = vol.state
+            if (state != Environment.MEDIA_MOUNTED && state != Environment.MEDIA_MOUNTED_READ_ONLY) {
+                continue
+            }
+            val isPrimary = vol.isPrimary
+            val id = if (isPrimary) "primary" else (vol.uuid ?: vol.getDescription(context) ?: "ext_${volumes.size}")
+            if (!seenIds.add(id)) continue
+
+            val dirPath: String? = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> vol.directory?.absolutePath
+                isPrimary -> Environment.getExternalStorageDirectory().absolutePath
+                else -> findExternalDirForUuid(context, vol.uuid)
+            }
+
+            val stats = readStatFs(dirPath ?: if (isPrimary) Environment.getDataDirectory().absolutePath else null)
+            val label = vol.getDescription(context)?.takeIf { it.isNotBlank() }
+                ?: if (isPrimary) "Internal Storage" else "External Drive"
+
+            volumes.add(
+                StorageVolumeInfo(
+                    id = id,
+                    label = label,
+                    totalBytes = stats.first,
+                    freeBytes = stats.second,
+                    isRemovable = vol.isRemovable,
+                    isPrimary = isPrimary,
+                    path = dirPath,
+                )
+            )
+        }
+
+        if (volumes.isEmpty()) {
+            val dataStats = readStatFs(Environment.getDataDirectory().absolutePath)
+            volumes.add(
+                StorageVolumeInfo(
+                    id = "primary",
+                    label = "Internal Storage",
+                    totalBytes = dataStats.first,
+                    freeBytes = dataStats.second,
+                    isRemovable = false,
+                    isPrimary = true,
+                    path = Environment.getDataDirectory().absolutePath,
+                )
+            )
+        }
+
+        return volumes.sortedByDescending { it.isPrimary }
+    }
+
+    private fun findExternalDirForUuid(context: Context, uuid: String?): String? {
+        if (uuid.isNullOrBlank()) return null
+        val externalDirs = context.getExternalFilesDirs(null)
+        for (file in externalDirs) {
+            if (file != null && file.absolutePath.contains(uuid, ignoreCase = true)) {
+                val rootIdx = file.absolutePath.indexOf("/Android/")
+                return if (rootIdx > 0) file.absolutePath.substring(0, rootIdx) else file.absolutePath
+            }
+        }
+        return null
+    }
+
+    private fun readStatFs(path: String?): Pair<Long, Long> {
+        if (path.isNullOrBlank()) return 0L to 0L
+        return runCatching {
+            val file = File(path)
+            if (!file.exists()) return 0L to 0L
+            val stat = StatFs(file.absolutePath)
+            stat.totalBytes to stat.availableBytes
+        }.getOrDefault(0L to 0L)
+    }
+
+    fun resolveTreeDisplayName(context: Context, treeUri: Uri): String {
+        val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+        if (docId != null) {
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            runCatching {
+                context.contentResolver.query(docUri, rootProjection, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val name = cursor.getString(0)
+                        if (!name.isNullOrBlank()) {
+                            return if (docId == "primary:") "Internal Storage" else name
+                        }
+                    }
+                }
+            }
+            if (docId == "primary:") return "Internal Storage"
+            if (docId.endsWith(":")) return docId.removeSuffix(":")
+            val slash = docId.lastIndexOf('/')
+            if (slash >= 0 && slash < docId.lastIndex) return docId.substring(slash + 1)
+            val colon = docId.lastIndexOf(':')
+            if (colon >= 0 && colon < docId.lastIndex) return docId.substring(colon + 1)
+        }
+        return treeUri.lastPathSegment?.substringAfterLast(':')?.ifBlank { "Storage" } ?: "Storage"
+    }
+
+    fun isExternalTreeUri(treeUri: Uri): Boolean {
+        val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return false
+        return !docId.startsWith("primary:", ignoreCase = true)
+    }
+
+    fun hasPersistedReadPermission(context: Context, treeUri: Uri): Boolean {
+        return context.contentResolver.persistedUriPermissions.any {
+            it.uri == treeUri && it.isReadPermission
+        }
+    }
+
+    suspend fun scanTreeUri(
+        context: Context,
+        treeUri: Uri,
+        onProgress: (ScanProgress) -> Unit,
+    ): StorageScanResult = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootName = resolveTreeDisplayName(context, treeUri)
+        val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+        val isExternal = isExternalTreeUri(treeUri)
+
+        val visitedDocIds = HashSet<String>()
+        val allFiles = ArrayList<FileEntry>(512)
+        val filesById = HashMap<String, FileEntry>(512)
+        val folderBuilders = LinkedHashMap<String, MutableFolder>()
+
+        var filesScanned = 0
+        var foldersScanned = 0
+        var bytesIndexed = 0L
+        var skippedCount = 0
+        var lastProgressEmit = 0L
+
+        suspend fun scanFolder(
+            docId: String,
+            folderUri: Uri,
+            name: String,
+            relativePath: String,
+            parentId: String?,
+            depth: Int,
+        ): String? {
+            currentCoroutineContext().ensureActive()
+            if (depth > MAX_SCAN_DEPTH || !visitedDocIds.add(docId)) {
+                return null
+            }
+
+            foldersScanned++
+            val folderId = docId
+            val builder = MutableFolder(
+                id = folderId,
+                documentId = docId,
+                uriString = folderUri.toString(),
+                name = name,
+                relativePath = relativePath,
+                parentId = parentId,
+                depth = depth,
+            )
+            folderBuilders[folderId] = builder
+
+            val now = System.currentTimeMillis()
+            if (now - lastProgressEmit >= PROGRESS_INTERVAL_MS) {
+                lastProgressEmit = now
+                onProgress(
+                    ScanProgress(
+                        sourceName = rootName,
+                        filesScanned = filesScanned,
+                        foldersScanned = foldersScanned,
+                        bytesIndexed = bytesIndexed,
+                        currentFolder = relativePath,
+                    )
+                )
+            }
+
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+            val subFoldersToScan = mutableListOf<Triple<String, String, String>>()
+
+            try {
+                resolver.query(childrenUri, childProjection, null, null, null)?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val modCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    val flagsCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
+
+                    while (cursor.moveToNext()) {
+                        currentCoroutineContext().ensureActive()
+                        val childId = if (idCol >= 0) cursor.getString(idCol) else null
+                        if (childId.isNullOrBlank()) continue
+                        val childName = (if (nameCol >= 0) cursor.getString(nameCol) else null)
+                            ?.takeIf { it.isNotBlank() } ?: "Unnamed"
+                        val mimeType = (if (mimeCol >= 0) cursor.getString(mimeCol) else null)
+                            ?: "application/octet-stream"
+                        val childRelPath = if (relativePath.isEmpty()) childName else "$relativePath/$childName"
+
+                        if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            subFoldersToScan.add(Triple(childId, childName, childRelPath))
+                        } else {
+                            val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
+                                cursor.getLong(sizeCol).coerceAtLeast(0L)
+                            } else {
+                                0L
+                            }
+                            val lastMod = if (modCol >= 0 && !cursor.isNull(modCol)) {
+                                cursor.getLong(modCol)
+                            } else {
+                                0L
+                            }
+                            val flags = if (flagsCol >= 0 && !cursor.isNull(flagsCol)) {
+                                cursor.getInt(flagsCol)
+                            } else {
+                                0
+                            }
+                            val canDelete = (flags and DocumentsContract.Document.FLAG_SUPPORTS_DELETE) != 0
+                            val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            val category = FormatUtils.classifyFile(childName, mimeType)
+
+                            val entry = FileEntry(
+                                id = childId,
+                                documentId = childId,
+                                uriString = childUri.toString(),
+                                name = childName,
+                                mimeType = mimeType,
+                                sizeBytes = size,
+                                lastModified = lastMod,
+                                category = category,
+                                parentFolderId = folderId,
+                                relativePath = childRelPath,
+                                canDelete = canDelete,
+                            )
+                            allFiles.add(entry)
+                            filesById[entry.id] = entry
+                            builder.childFileIds.add(entry.id)
+                            builder.directFileCount++
+                            builder.totalBytes += size
+                            builder.categoryBytes[category] = (builder.categoryBytes[category] ?: 0L) + size
+
+                            filesScanned++
+                            bytesIndexed += size
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                skippedCount++
+            }
+
+            for ((subId, subName, subRelPath) in subFoldersToScan) {
+                val subUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, subId)
+                val addedId = scanFolder(
+                    docId = subId,
+                    folderUri = subUri,
+                    name = subName,
+                    relativePath = subRelPath,
+                    parentId = folderId,
+                    depth = depth + 1,
+                )
+                if (addedId != null) {
+                    builder.childFolderIds.add(addedId)
+                    builder.directFolderCount++
+                }
+            }
+
+            return folderId
+        }
+
+        val rootFolderId = scanFolder(
+            docId = rootDocId,
+            folderUri = rootUri,
+            name = rootName,
+            relativePath = "",
+            parentId = null,
+            depth = 0,
+        ) ?: rootDocId
+
+        // Roll up folder totals bottom-up by descending depth
+        val byDepthDesc = folderBuilders.values.sortedByDescending { it.depth }
+        for (folder in byDepthDesc) {
+            var totalBytes = folder.totalBytes
+            var recFiles = folder.directFileCount
+            var recFolders = folder.directFolderCount
+            val mergedCats = folder.categoryBytes.toMutableMap()
+
+            for (childId in folder.childFolderIds) {
+                val child = folderBuilders[childId] ?: continue
+                totalBytes += child.rolledBytes
+                recFiles += child.rolledFileCount
+                recFolders += child.rolledFolderCount
+                for ((cat, bytes) in child.rolledCategoryBytes) {
+                    mergedCats[cat] = (mergedCats[cat] ?: 0L) + bytes
+                }
+            }
+            folder.rolledBytes = totalBytes
+            folder.rolledFileCount = recFiles
+            folder.rolledFolderCount = recFolders
+            folder.rolledCategoryBytes = mergedCats
+        }
+
+        val immutableFolders = folderBuilders.mapValues { (_, mf) ->
+            FolderNode(
+                id = mf.id,
+                documentId = mf.documentId,
+                uriString = mf.uriString,
+                name = mf.name,
+                relativePath = mf.relativePath,
+                parentId = mf.parentId,
+                depth = mf.depth,
+                totalBytes = mf.rolledBytes,
+                directFileCount = mf.directFileCount,
+                recursiveFileCount = mf.rolledFileCount,
+                directFolderCount = mf.directFolderCount,
+                recursiveFolderCount = mf.rolledFolderCount,
+                categoryBytes = mf.rolledCategoryBytes,
+                childFolderIds = mf.childFolderIds.toList(),
+                childFileIds = mf.childFileIds.toList(),
+            )
+        }
+
+        val rootNode = immutableFolders[rootFolderId]
+        val totalBytes = rootNode?.totalBytes ?: bytesIndexed
+        val scannedAt = System.currentTimeMillis()
+        val updatedSource = ScannedSource(
+            treeUri = treeUri.toString(),
+            displayName = rootName,
+            isExternalVolume = isExternal,
+            lastScannedAt = scannedAt,
+            lastTotalBytes = totalBytes,
+            lastFileCount = allFiles.size,
+        )
+
+        onProgress(
+            ScanProgress(
+                sourceName = rootName,
+                filesScanned = filesScanned,
+                foldersScanned = foldersScanned,
+                bytesIndexed = bytesIndexed,
+                currentFolder = rootName,
+            )
+        )
+
+        buildScanResult(
+            source = updatedSource,
+            rootFolderId = rootFolderId,
+            folders = immutableFolders,
+            files = allFiles,
+            filesById = filesById,
+            scannedAtMillis = scannedAt,
+            skippedCount = skippedCount,
+        )
+    }
+
+    suspend fun deleteFile(context: Context, file: FileEntry): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            DocumentsContract.deleteDocument(context.contentResolver, Uri.parse(file.uriString))
+        }.getOrDefault(false)
+    }
+
+    fun removeFileFromResult(result: StorageScanResult, file: FileEntry): StorageScanResult {
+        if (!result.filesById.containsKey(file.id)) return result
+
+        val newFiles = result.files.filterNot { it.id == file.id }
+        val newFilesById = result.filesById.toMutableMap().apply { remove(file.id) }
+        val newFolders = result.folders.toMutableMap()
+
+        var cursorId: String? = file.parentFolderId
+        var isDirectParent = true
+        while (cursorId != null) {
+            val node = newFolders[cursorId] ?: break
+            val newCatBytes = node.categoryBytes.toMutableMap()
+            val updatedCatSize = ((newCatBytes[file.category] ?: 0L) - file.sizeBytes).coerceAtLeast(0L)
+            if (updatedCatSize == 0L) newCatBytes.remove(file.category) else newCatBytes[file.category] = updatedCatSize
+
+            newFolders[cursorId] = node.copy(
+                totalBytes = (node.totalBytes - file.sizeBytes).coerceAtLeast(0L),
+                directFileCount = if (isDirectParent) (node.directFileCount - 1).coerceAtLeast(0) else node.directFileCount,
+                recursiveFileCount = (node.recursiveFileCount - 1).coerceAtLeast(0),
+                categoryBytes = newCatBytes,
+                childFileIds = if (isDirectParent) node.childFileIds.filterNot { it == file.id } else node.childFileIds,
+            )
+            cursorId = node.parentId
+            isDirectParent = false
+        }
+
+        val rootTotal = newFolders[result.rootFolderId]?.totalBytes ?: 0L
+        val updatedSource = result.source.copy(
+            lastTotalBytes = rootTotal,
+            lastFileCount = newFiles.size,
+        )
+
+        return buildScanResult(
+            source = updatedSource,
+            rootFolderId = result.rootFolderId,
+            folders = newFolders,
+            files = newFiles,
+            filesById = newFilesById,
+            scannedAtMillis = result.scannedAtMillis,
+            skippedCount = result.skippedCount,
+        )
+    }
+
+    private fun buildScanResult(
+        source: ScannedSource,
+        rootFolderId: String,
+        folders: Map<String, FolderNode>,
+        files: List<FileEntry>,
+        filesById: Map<String, FileEntry>,
+        scannedAtMillis: Long,
+        skippedCount: Int,
+    ): StorageScanResult {
+        val totalBytes = folders[rootFolderId]?.totalBytes ?: files.sumOf { it.sizeBytes }
+        val sortedBySize = files.sortedByDescending { it.sizeBytes }
+        val largestFileSize = sortedBySize.firstOrNull()?.sizeBytes ?: 0L
+
+        val grouped = files.groupBy { it.category }
+        val categorySummaries = FileCategory.entries.map { cat ->
+            val catFiles = grouped[cat].orEmpty()
+            val catBytes = catFiles.sumOf { it.sizeBytes }
+            val count = catFiles.size
+            CategorySummary(
+                category = cat,
+                totalBytes = catBytes,
+                fileCount = count,
+                averageBytes = if (count > 0) catBytes / count else 0L,
+                shareFraction = if (totalBytes > 0L) (catBytes.toDouble() / totalBytes.toDouble()).toFloat() else 0f,
+                largestFile = catFiles.maxByOrNull { it.sizeBytes },
+            )
+        }.sortedByDescending { it.totalBytes }
+
+        val insight = computeInsight(sortedBySize, categorySummaries, totalBytes)
+
+        return StorageScanResult(
+            source = source,
+            rootFolderId = rootFolderId,
+            totalBytes = totalBytes,
+            totalFiles = files.size,
+            totalFolders = (folders.size - 1).coerceAtLeast(0),
+            scannedAtMillis = scannedAtMillis,
+            folders = folders,
+            files = sortedBySize,
+            filesById = filesById,
+            categorySummaries = categorySummaries,
+            largestFileSize = largestFileSize,
+            insight = insight,
+            skippedCount = skippedCount,
+        )
+    }
+
+    private fun computeInsight(
+        filesBySizeDesc: List<FileEntry>,
+        categories: List<CategorySummary>,
+        totalBytes: Long,
+    ): StorageInsight? {
+        if (filesBySizeDesc.isEmpty() || totalBytes <= 0L) return null
+        val topCategory = categories.firstOrNull { it.totalBytes > 0L }
+        val top5Bytes = filesBySizeDesc.take(5).sumOf { it.sizeBytes }
+        val top5Share = top5Bytes.toFloat() / totalBytes.toFloat()
+
+        return if (filesBySizeDesc.size >= 10 && top5Share >= 0.45f) {
+            StorageInsight(
+                title = "Top 5 files use ${FormatUtils.formatPercent(top5Share)} of space",
+                subtitle = "${FormatUtils.formatBytes(top5Bytes)} across your 5 largest items. Tap Files to review them.",
+                accentCategory = filesBySizeDesc.first().category,
+                targetCategory = filesBySizeDesc.first().category,
+            )
+        } else if (topCategory != null && topCategory.shareFraction >= 0.35f) {
+            StorageInsight(
+                title = "${labelForInsight(topCategory.category)} take ${FormatUtils.formatPercent(topCategory.shareFraction)} of this scan",
+                subtitle = "${topCategory.fileCount} files totaling ${FormatUtils.formatBytes(topCategory.totalBytes)}. Largest is ${FormatUtils.formatBytes(topCategory.largestFile?.sizeBytes ?: 0L)}.",
+                accentCategory = topCategory.category,
+                targetCategory = topCategory.category,
+            )
+        } else {
+            val largeCount = filesBySizeDesc.count { it.sizeBytes >= 50_000_000L }
+            if (largeCount > 0) {
+                val largeBytes = filesBySizeDesc.filter { it.sizeBytes >= 50_000_000L }.sumOf { it.sizeBytes }
+                StorageInsight(
+                    title = "$largeCount files over 50 MB found",
+                    subtitle = "${FormatUtils.formatBytes(largeBytes)} total in large items ready to review.",
+                    accentCategory = FileCategory.OTHER,
+                    targetCategory = null,
+                )
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun labelForInsight(category: FileCategory): String = when (category) {
+        FileCategory.VIDEOS -> "Videos"
+        FileCategory.IMAGES -> "Images"
+        FileCategory.AUDIO -> "Audio files"
+        FileCategory.DOCUMENTS -> "Documents"
+        FileCategory.ARCHIVES -> "Archives"
+        FileCategory.APPS -> "App packages"
+        FileCategory.OTHER -> "Other files"
+    }
+
+    private class MutableFolder(
+        val id: String,
+        val documentId: String,
+        val uriString: String,
+        val name: String,
+        val relativePath: String,
+        val parentId: String?,
+        val depth: Int,
+        var totalBytes: Long = 0L,
+        var directFileCount: Int = 0,
+        var directFolderCount: Int = 0,
+        val categoryBytes: MutableMap<FileCategory, Long> = mutableMapOf(),
+        val childFolderIds: MutableList<String> = mutableListOf(),
+        val childFileIds: MutableList<String> = mutableListOf(),
+        var rolledBytes: Long = 0L,
+        var rolledFileCount: Int = 0,
+        var rolledFolderCount: Int = 0,
+        var rolledCategoryBytes: Map<FileCategory, Long> = emptyMap(),
+    )
+}

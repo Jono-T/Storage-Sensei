@@ -1,0 +1,104 @@
+<resources>
+    <string name="app_name">Storage Sensei</string>
+
+    <!-- Navigation Tabs -->
+    <string name="tab_map">Map</string>
+    <string name="tab_files">Files</string>
+    <string name="tab_folders">Folders</string>
+    <string name="tab_types">Types</string>
+
+    <!-- Actions & CTAs -->
+    <string name="action_scan_folder">Scan Folder or Drive</string>
+    <string name="action_add_source">Add Drive</string>
+    <string name="action_rescan">Rescan</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_drill_in">Open Folder</string>
+    <string name="action_open_file">Open</string>
+    <string name="action_share_file">Share</string>
+    <string name="action_delete_file">Delete</string>
+    <string name="action_remove_source">Remove</string>
+    <string name="action_confirm_delete">Delete Forever</string>
+    <string name="action_keep">Keep</string>
+    <string name="action_system_storage">System Storage</string>
+    <string name="action_clear_search">Clear search</string>
+    <string name="action_navigate_up">Go up</string>
+    <string name="action_color_by_type">By Type</string>
+    <string name="action_color_by_heat">By Size</string>
+    <string name="action_sort">Sort</string>
+    <string name="action_toggle_theme">Toggle theme</string>
+    <string name="action_flat_folders">All Nested</string>
+    <string name="action_tree_folders">Hierarchy</string>
+    <string name="action_reveal_folder">In Folder</string>
+
+    <!-- Empty & Onboarding -->
+    <string name="empty_title">See where every byte lives</string>
+    <string name="empty_subtitle">Pick your phone storage, an SD card, or a USB drive to map file sizes, browse heavy folders, and filter by type — completely on device with zero broad permissions.</string>
+    <string name="privacy_note">Uses Android Storage Access Framework. Nothing leaves your device.</string>
+    <string name="volumes_header">Device Volumes</string>
+    <string name="saved_sources_header">Scanned Locations</string>
+    <string name="internal_storage_label">Internal Storage</string>
+    <string name="external_storage_label">External Drive</string>
+    <string name="removable_badge">External</string>
+    <string name="primary_badge">Phone</string>
+    <string name="free_space_fmt">%1$s free of %2$s</string>
+    <string name="used_percent_fmt">%1$s used</string>
+
+    <!-- Scanning & Errors -->
+    <string name="scanning_title">Analyzing storage…</string>
+    <string name="scanning_counts_fmt">%1$d files · %2$d folders</string>
+    <string name="no_results_title">No matching files</string>
+    <string name="no_results_subtitle">Try clearing your search or selecting another category filter.</string>
+    <string name="empty_folder_title">Empty folder</string>
+    <string name="empty_folder_subtitle">No files or subfolders were found in this directory.</string>
+    <string name="delete_confirm_title">Delete this file?</string>
+    <string name="delete_confirm_body">“%1$s” (%2$s) will be permanently removed from your storage.</string>
+    <string name="error_no_app_to_open">No app found to open this file type.</string>
+    <string name="error_delete_failed">Could not delete this file. It may be read-only.</string>
+    <string name="error_scan_failed">Could not read that folder. Try granting access again.</string>
+    <string name="error_source_revoked">Access to this folder expired. Tap to re-select it.</string>
+
+    <!-- File Categories -->
+    <string name="cat_all">All</string>
+    <string name="cat_videos">Videos</string>
+    <string name="cat_images">Images</string>
+    <string name="cat_audio">Audio</string>
+    <string name="cat_documents">Docs</string>
+    <string name="cat_archives">Archives</string>
+    <string name="cat_apps">Apps</string>
+    <string name="cat_other">Other</string>
+
+    <!-- Labels -->
+    <string name="search_files_hint">Search files by name…</string>
+    <string name="search_folders_hint">Search folders…</string>
+    <string name="label_largest_first">Largest first</string>
+    <string name="label_smallest_first">Smallest first</string>
+    <string name="label_name_asc">Name (A–Z)</string>
+    <string name="label_name_desc">Name (Z–A)</string>
+    <string name="label_newest_first">Newest first</string>
+    <string name="label_oldest_first">Oldest first</string>
+    <string name="label_most_files">Most files</string>
+    <string name="label_by_type">File type</string>
+    <string name="label_size">Size</string>
+    <string name="label_exact_bytes">Exact bytes</string>
+    <string name="label_modified">Modified</string>
+    <string name="label_location">Location</string>
+    <string name="label_mime_type">MIME type</string>
+    <string name="label_share_of_parent">Share of folder</string>
+    <string name="label_share_of_total">Share of scan</string>
+    <string name="label_largest_file">Largest file</string>
+    <string name="label_avg_size">Average</string>
+    <string name="label_subfolders">Subfolders</string>
+    <string name="label_files_here">Files here</string>
+    <string name="label_insights_title">Storage Insight</string>
+    <string name="label_scanned_total">Scanned Size</string>
+    <string name="label_of_parent_fmt">%1$s of parent</string>
+    <string name="cd_storage_hero">Storage Sensei visual block illustration</string>
+    <string name="cd_file_category_icon">File category icon</string>
+    <string name="cd_folder_icon">Folder icon</string>
+    <string name="cd_volume_icon">Storage volume icon</string>
+    <string name="cd_treemap_canvas">Interactive storage treemap visualization</string>
+    <string name="cd_donut_chart">File type breakdown donut chart</string>
+    <string name="cd_more_options">More options</string>
+    <string name="cd_back">Back</string>
+    <string name="cd_close">Close</string>
+</resources>
