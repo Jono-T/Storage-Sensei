@@ -56,6 +56,11 @@ data class CorpseEntry(
     val safUriString: String? = null,
 )
 
+sealed interface CorpseScanOutcome {
+    data class Success(val items: List<CorpseEntry>) : CorpseScanOutcome
+    data class Unavailable(val reason: String) : CorpseScanOutcome
+}
+
 // ---------- SystemCleaner ----------
 
 enum class JunkType(val label: String) {
@@ -199,10 +204,9 @@ object SenseiToolsAnalyzer {
                     val extStats = runCatching {
                         ssm.queryExternalStatsForUser(StorageManager.UUID_DEFAULT, userHandle)
                     }.getOrNull()
-                    val userFiles = maxOf(
-                        extStats?.let { it.imageBytes + it.videoBytes + it.audioBytes + it.totalBytes } ?: 0L,
-                        scannedUserBytes,
-                    ).coerceAtMost((usedBytes - appsTotal).coerceAtLeast(0L))
+                    // StorageStats.totalBytes already includes images, videos, and audio — do not double-count.
+                    val userFiles = computeExternalUserBytes(extStats?.totalBytes ?: 0L, scannedUserBytes)
+                        .coerceAtMost((usedBytes - appsTotal).coerceAtLeast(0L))
                     val systemData = (usedBytes - appsTotal - userFiles).coerceAtLeast(0L)
                     return@withContext PrimaryStorageBreakdown(
                         totalBytes = totalBytes,
@@ -266,84 +270,73 @@ object SenseiToolsAnalyzer {
         }.getOrDefault(0L to 0L)
     }
 
+    internal fun computeExternalUserBytes(extTotalBytes: Long, scannedUserBytes: Long): Long {
+        return maxOf(extTotalBytes.coerceAtLeast(0L), scannedUserBytes.coerceAtLeast(0L))
+    }
+
     // ---------- CorpseFinder ----------
 
     suspend fun scanCorpses(
         context: Context,
-        safResult: StorageScanResult?,
-    ): List<CorpseEntry> = withContext(Dispatchers.IO) {
-        val corpses = mutableListOf<CorpseEntry>()
-        val pmPackages = runCatching {
-            context.packageManager.getInstalledApplications(0).map { it.packageName }.toSet()
-        }.getOrDefault(emptySet())
-
-        if (ShizukuManager.status.value.isReady) {
-            val installed = ShizukuManager.listInstalledPackageSet() ?: pmPackages
-            val dirs = listOf(
-                "/storage/emulated/0/Android/data" to "Android/data",
-                "/storage/emulated/0/Android/obb" to "Android/obb",
-                "/storage/emulated/0/Android/media" to "Android/media",
+        @Suppress("UNUSED_PARAMETER") safResult: StorageScanResult?,
+    ): CorpseScanOutcome = withContext(Dispatchers.IO) {
+        // Without Shizuku, Android 11+ package visibility hides non-launcher apps (keyboards, plugins, services),
+        // making orphan detection unsafe. Refuse to run without a complete package list from Shizuku.
+        if (!ShizukuManager.status.value.isReady) {
+            return@withContext CorpseScanOutcome.Unavailable(
+                "CorpseFinder requires Shizuku so all installed apps (including keyboards, plugins, and services) can be verified safely."
             )
-            for ((dirPath, label) in dirs) {
-                coroutineContext.ensureActive()
-                val raw = ShizukuManager.exec("for d in '$dirPath'/*; do [ -d \"\$d\" ] && du -sk \"\$d\" 2>/dev/null; done")
-                if (raw.isNullOrBlank()) continue
-                raw.lineSequence().forEach { line ->
-                    val parts = line.trim().split(Regex("\\s+"), limit = 2)
-                    if (parts.size == 2) {
-                        val kb = parts[0].toLongOrNull() ?: 0L
-                        val path = parts[1].trim()
-                        val pkg = path.substringAfterLast('/')
-                        if (looksLikePackageName(pkg) && pkg !in installed && pkg != "com.google.android.gms") {
-                            corpses.add(
-                                CorpseEntry(
-                                    id = "shz:$path",
-                                    packageName = pkg,
-                                    path = path,
-                                    locationType = label,
-                                    sizeBytes = kb * 1024L,
-                                    isShizukuPath = true,
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-            return@withContext corpses.sortedByDescending { it.sizeBytes }
         }
 
-        // Fallback: inspect scanned SAF folder tree if user scanned /Android/data, /obb, or root
-        if (safResult != null) {
-            for (folder in safResult.folders.values) {
-                val rel = folder.relativePath
-                val isAppContainer = rel.contains("Android/data/", ignoreCase = true) ||
-                    rel.contains("Android/obb/", ignoreCase = true) ||
-                    rel.contains("Android/media/", ignoreCase = true) ||
-                    (safResult.source.displayName in setOf("data", "obb", "media") && folder.depth == 1)
-                if (isAppContainer && looksLikePackageName(folder.name) && folder.name !in pmPackages) {
-                    val locType = when {
-                        rel.contains("obb", ignoreCase = true) -> "Android/obb"
-                        rel.contains("media", ignoreCase = true) -> "Android/media"
-                        else -> "Android/data"
-                    }
-                    corpses.add(
-                        CorpseEntry(
-                            id = "saf:${folder.id}",
-                            packageName = folder.name,
-                            path = rel.ifBlank { folder.name },
-                            locationType = locType,
-                            sizeBytes = folder.totalBytes,
-                            isShizukuPath = false,
-                            safUriString = folder.uriString,
+        val installed = ShizukuManager.listInstalledPackageSet()
+        if (installed.isNullOrEmpty()) {
+            return@withContext CorpseScanOutcome.Unavailable(
+                "Could not read the complete installed-package list from Shizuku. Scan aborted to protect app data."
+            )
+        }
+
+        val corpses = mutableListOf<CorpseEntry>()
+        val dirs = listOf(
+            "/storage/emulated/0/Android/data" to "Android/data",
+            "/storage/emulated/0/Android/obb" to "Android/obb",
+            "/storage/emulated/0/Android/media" to "Android/media",
+        )
+        for ((dirPath, label) in dirs) {
+            coroutineContext.ensureActive()
+            val raw = ShizukuManager.exec("for d in '$dirPath'/*; do [ -d \"\$d\" ] && du -sk \"\$d\" 2>/dev/null; done")
+            if (raw.isNullOrBlank() || raw.trimStart().startsWith("ERR:")) continue
+            raw.lineSequence().forEach { line ->
+                val parts = line.trim().split(Regex("\\s+"), limit = 2)
+                if (parts.size == 2) {
+                    val kb = parts[0].toLongOrNull() ?: 0L
+                    val path = parts[1].trim()
+                    val pkg = path.substringAfterLast('/')
+                    if (isOrphanPackageCandidate(pkg, installed)) {
+                        corpses.add(
+                            CorpseEntry(
+                                id = "shz:$path",
+                                packageName = pkg,
+                                path = path,
+                                locationType = label,
+                                sizeBytes = kb * 1024L,
+                                isShizukuPath = true,
+                            )
                         )
-                    )
+                    }
                 }
             }
         }
-        corpses.sortedByDescending { it.sizeBytes }
+        CorpseScanOutcome.Success(corpses.sortedByDescending { it.sizeBytes })
     }
 
-    private fun looksLikePackageName(name: String): Boolean {
+    internal fun isOrphanPackageCandidate(name: String, installedPackages: Set<String>): Boolean {
+        if (installedPackages.isEmpty()) return false
+        return looksLikePackageName(name) &&
+            name !in installedPackages &&
+            name != "com.google.android.gms"
+    }
+
+    internal fun looksLikePackageName(name: String): Boolean {
         return name.contains('.') &&
             !name.startsWith('.') &&
             !name.endsWith('.') &&
@@ -385,7 +378,7 @@ object SenseiToolsAnalyzer {
                 if (folder.id == safResult.rootFolderId) continue
                 val pathKey = if (isDirectOrShizuku) folder.id else folder.relativePath
                 if (pathKey.contains("/Android/data") || pathKey.contains("/Android/obb")) continue
-                val isEmpty = folder.recursiveFileCount == 0 && folder.directFolderCount == 0
+                val isEmpty = folder.isReadable && folder.recursiveFileCount == 0 && folder.directFolderCount == 0
                 val isThumb = folder.name.equals(".thumbnails", ignoreCase = true)
                 val isLost = folder.name.equals("LOST.DIR", ignoreCase = true)
                 val type = when {
@@ -417,6 +410,7 @@ object SenseiToolsAnalyzer {
             var fileJunkCount = 0
             val dirSet = LinkedHashSet<String>()
             val nonEmptyDirs = HashSet<String>()
+            val unreadableDirs = HashSet<String>()
             var resolvedRoot = "/storage/emulated/0"
             var rootResolved = false
             var earlyStopped = false
@@ -429,7 +423,7 @@ object SenseiToolsAnalyzer {
                     val size = parts[1].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                     val path = parts[3].trimEnd('/')
                     if (path.isBlank()) return@forEach
-                    if (!rootResolved && kind == "D") {
+                    if (!rootResolved && (kind == "D" || kind == "U")) {
                         resolvedRoot = path
                         rootResolved = true
                     }
@@ -440,7 +434,9 @@ object SenseiToolsAnalyzer {
                         nonEmptyDirs.add(parent)
                     }
 
-                    if (kind == "D") {
+                    if (kind == "U") {
+                        unreadableDirs.add(path)
+                    } else if (kind == "D") {
                         if (path != resolvedRoot && dirSet.size < 2000) {
                             dirSet.add(path)
                         }
@@ -473,7 +469,13 @@ object SenseiToolsAnalyzer {
             if (!earlyStopped) {
                 var emptyAdded = 0
                 for (dir in dirSet) {
-                    if (dir !in nonEmptyDirs && !dir.contains("/Android/") && emptyAdded < 120 && seenPaths.add(dir)) {
+                    if (
+                        dir !in unreadableDirs &&
+                        dir !in nonEmptyDirs &&
+                        !dir.contains("/Android/") &&
+                        emptyAdded < 120 &&
+                        seenPaths.add(dir)
+                    ) {
                         emptyAdded++
                         items.add(
                             JunkItem(
@@ -521,7 +523,7 @@ object SenseiToolsAnalyzer {
         items.sortedWith(compareByDescending<JunkItem> { it.sizeBytes }.thenBy { it.name })
     }
 
-    private fun classifyJunkType(name: String, isDir: Boolean): JunkType? {
+    internal fun classifyJunkType(name: String, isDir: Boolean): JunkType? {
         if (isDir) return null
         val ext = FormatUtils.fileExtension(name)
         return when (ext) {
@@ -531,6 +533,14 @@ object SenseiToolsAnalyzer {
             "apk", "xapk", "apks" -> JunkType.LEFTOVER_APK
             else -> null
         }
+    }
+
+    /**
+     * Potentially user-valuable items (.apk/.xapk/.apks installers and .bak/.old/.chk backups)
+     * default to UNCHECKED in the review screen so users must opt in before deleting them.
+     */
+    internal fun isDefaultSelectedJunk(type: JunkType): Boolean {
+        return type != JunkType.LEFTOVER_APK && type != JunkType.BACKUP_FILE
     }
 
     // ---------- AppCleaner ----------
@@ -610,6 +620,7 @@ object SenseiToolsAnalyzer {
     suspend fun findDuplicates(
         context: Context,
         safResult: StorageScanResult?,
+        onProgress: (processed: Int, total: Int) -> Unit = { _, _ -> },
     ): List<DuplicateGroup> = withContext(Dispatchers.IO) {
         if (safResult == null || safResult.files.isEmpty()) return@withContext emptyList()
 
@@ -621,6 +632,10 @@ object SenseiToolsAnalyzer {
 
         if (sizeGroups.isEmpty()) return@withContext emptyList()
 
+        val totalCandidates = sizeGroups.values.sumOf { it.size }
+        var processed = 0
+        onProgress(0, totalCandidates)
+
         val resolver = context.contentResolver
         val finalGroups = mutableListOf<DuplicateGroup>()
 
@@ -628,6 +643,10 @@ object SenseiToolsAnalyzer {
             coroutineContext.ensureActive()
             // Pass 2: fast partial hash of first 64 KB
             val partialGroups = candidates.groupBy { file ->
+                processed++
+                if (processed % 8 == 0 || processed == totalCandidates) {
+                    onProgress(processed, totalCandidates)
+                }
                 hashStreamPrefix(resolver, file.uriString, limitBytes = 65_536)
             }.filterKeys { it != null }.filterValues { it.size >= 2 }
 

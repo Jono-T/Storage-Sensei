@@ -128,13 +128,12 @@ private fun ToolTopBar(
 @Composable
 fun CorpseFinderScreen(
     items: List<CorpseEntry>,
+    statusMessage: String?,
     isScanning: Boolean,
     shizukuReady: Boolean,
-    hasSafScan: Boolean,
     onBack: () -> Unit,
     onScan: () -> Unit,
     onConnectShizuku: () -> Unit,
-    onPickFolder: () -> Unit,
     onDeleteItem: (CorpseEntry) -> Unit,
     onDeleteAll: () -> Unit,
     modifier: Modifier = Modifier,
@@ -142,32 +141,46 @@ fun CorpseFinderScreen(
     BackHandler { onBack() }
     val palette = LocalSenseiPalette.current
     val totalBytes = remember(items) { items.sumOf { it.sizeBytes } }
+    var pendingDelete by remember { mutableStateOf<CorpseEntry?>(null) }
+    var confirmCleanAll by remember { mutableStateOf(false) }
 
     Column(modifier = modifier.fillMaxSize()) {
         ToolTopBar(
             title = stringResource(R.string.tool_corpse_finder),
-            subtitle = "${items.size} leftover folders · ${FormatUtils.formatBytes(totalBytes)}",
+            subtitle = if (shizukuReady) {
+                "${items.size} leftover folders · ${FormatUtils.formatBytes(totalBytes)}"
+            } else {
+                "Requires Shizuku for safe detection"
+            },
             isBusy = isScanning,
             onBack = onBack,
-            onScan = onScan,
+            onScan = { if (shizukuReady) onScan() else onConnectShizuku() },
         )
         if (isScanning) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
 
-        if (!shizukuReady && !hasSafScan) {
+        if (!shizukuReady) {
             PermissionHintBanner(
-                text = "Connect Shizuku to scan /Android/data, /obb, and /media for removed apps automatically, or pick an Android folder.",
+                text = "CorpseFinder requires Shizuku so every installed app (including keyboards, plugins, and background services) is checked before flagging leftovers. Scanning is disabled without Shizuku to prevent data loss.",
                 primaryLabel = "Connect Shizuku",
                 onPrimary = onConnectShizuku,
-                secondaryLabel = "Pick Folder",
-                onSecondary = onPickFolder,
+                secondaryLabel = null,
+                onSecondary = null,
+            )
+        } else if (statusMessage != null) {
+            PermissionHintBanner(
+                text = statusMessage,
+                primaryLabel = "Retry Scan",
+                onPrimary = onScan,
+                secondaryLabel = null,
+                onSecondary = null,
             )
         }
 
-        if (items.isNotEmpty()) {
+        if (shizukuReady && items.isNotEmpty()) {
             ActionSummaryBar(
                 summary = "${items.size} orphan folders · ${FormatUtils.formatBytes(totalBytes)}",
                 actionLabel = "Clean All",
-                onAction = onDeleteAll,
+                onAction = { confirmCleanAll = true },
             )
         }
 
@@ -176,11 +189,11 @@ fun CorpseFinderScreen(
         if (items.isEmpty() && !isScanning) {
             EmptyFilterState(
                 icon = Icons.Rounded.AutoDelete,
-                title = "No orphaned app data found",
-                subtitle = if (shizukuReady || hasSafScan) {
-                    "Your scanned Android folders look clean."
+                title = if (shizukuReady) "No orphaned app data found" else "Shizuku required",
+                subtitle = if (shizukuReady) {
+                    statusMessage ?: "Your Android app folders look clean."
                 } else {
-                    "Connect Shizuku or scan a folder to detect leftover app data."
+                    "Connect Shizuku to safely detect data belonging to uninstalled apps."
                 },
             )
         } else {
@@ -211,7 +224,7 @@ fun CorpseFinderScreen(
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(FormatUtils.formatBytes(corpse.sizeBytes), style = MonoDataMedium.copy(fontWeight = FontWeight.SemiBold))
-                        IconButton(onClick = { onDeleteItem(corpse) }) {
+                        IconButton(onClick = { pendingDelete = corpse }) {
                             Icon(Icons.Rounded.DeleteOutline, contentDescription = stringResource(R.string.action_delete_file), tint = MaterialTheme.colorScheme.error)
                         }
                     }
@@ -219,6 +232,44 @@ fun CorpseFinderScreen(
                 }
             }
         }
+    }
+
+    pendingDelete?.let { corpse ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete orphaned folder?") },
+            text = { Text("Permanently remove ${corpse.packageName} (${FormatUtils.formatBytes(corpse.sizeBytes)}) from ${corpse.locationType}? This cannot be undone.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteItem(corpse)
+                        pendingDelete = null
+                    },
+                ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (confirmCleanAll) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmCleanAll = false },
+            title = { Text("Clean all orphaned folders?") },
+            text = { Text("Permanently delete ${items.size} leftover folders (${FormatUtils.formatBytes(totalBytes)})? This cannot be undone.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmCleanAll = false
+                        onDeleteAll()
+                    },
+                ) { Text("Clean All", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCleanAll = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 
@@ -243,11 +294,24 @@ fun SystemCleanerScreen(
     BackHandler { onBack() }
     val palette = LocalSenseiPalette.current
     var selectedType by remember { mutableStateOf<JunkType?>(null) }
+    var selectedIds by remember(items) {
+        mutableStateOf(
+            items.filter { com.example.data.SenseiToolsAnalyzer.isDefaultSelectedJunk(it.type) }
+                .map { it.id }
+                .toSet()
+        )
+    }
+    var pendingDelete by remember { mutableStateOf<JunkItem?>(null) }
+    var confirmCleanSelected by remember { mutableStateOf(false) }
 
     val filtered = remember(items, selectedType) {
         if (selectedType == null) items else items.filter { it.type == selectedType }
     }
+    val selectedFiltered = remember(filtered, selectedIds) {
+        filtered.filter { it.id in selectedIds }
+    }
     val totalBytes = remember(filtered) { filtered.sumOf { it.sizeBytes } }
+    val selectedBytes = remember(selectedFiltered) { selectedFiltered.sumOf { it.sizeBytes } }
     val typesPresent = remember(items) { items.groupBy { it.type }.mapValues { it.value.size } }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -293,11 +357,46 @@ fun SystemCleanerScreen(
         }
 
         if (filtered.isNotEmpty()) {
-            ActionSummaryBar(
-                summary = "${filtered.size} superfluous items · ${FormatUtils.formatBytes(totalBytes)}",
-                actionLabel = "Clean All",
-                onAction = { onCleanAll(filtered) },
-            )
+            val hasCautionItems = remember(filtered) {
+                filtered.any { !com.example.data.SenseiToolsAnalyzer.isDefaultSelectedJunk(it.type) }
+            }
+            if (hasCautionItems) {
+                Text(
+                    text = "APKs and backups are unchecked by default — review before deleting.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            selectedIds = items
+                                .filter { com.example.data.SenseiToolsAnalyzer.isDefaultSelectedJunk(it.type) }
+                                .map { it.id }
+                                .toSet()
+                        },
+                    ) { Text("Select safe") }
+                    TextButton(onClick = { selectedIds = emptySet() }) { Text("Clear") }
+                }
+                TextButton(
+                    onClick = { confirmCleanSelected = true },
+                    enabled = selectedFiltered.isNotEmpty(),
+                ) {
+                    Text(
+                        text = if (selectedFiltered.isEmpty()) "Clean Selected"
+                        else "Clean (${selectedFiltered.size} · ${FormatUtils.formatBytes(selectedBytes)})",
+                        color = if (selectedFiltered.isNotEmpty()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         }
 
         HorizontalDivider(color = palette.hairline.copy(alpha = 0.6f))
@@ -314,15 +413,25 @@ fun SystemCleanerScreen(
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
                 items(filtered, key = { it.id }) { junk ->
+                    val checked = junk.id in selectedIds
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 11.dp),
+                            .clickable {
+                                selectedIds = if (checked) selectedIds - junk.id else selectedIds + junk.id
+                            }
+                            .padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        androidx.compose.material3.Checkbox(
+                            checked = checked,
+                            onCheckedChange = { isChecked ->
+                                selectedIds = if (isChecked) selectedIds + junk.id else selectedIds - junk.id
+                            },
+                        )
                         Box(
                             modifier = Modifier
-                                .size(38.dp)
+                                .size(36.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(palette.documents.copy(alpha = 0.14f)),
                             contentAlignment = Alignment.Center,
@@ -331,10 +440,10 @@ fun SystemCleanerScreen(
                                 imageVector = if (junk.isDirectory) Icons.Rounded.Folder else Icons.Rounded.CleaningServices,
                                 contentDescription = null,
                                 tint = palette.documents,
-                                modifier = Modifier.size(19.dp),
+                                modifier = Modifier.size(18.dp),
                             )
                         }
-                        Spacer(modifier = Modifier.width(12.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(junk.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text("${junk.type.label} · ${junk.path}", style = MonoDataSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -344,7 +453,7 @@ fun SystemCleanerScreen(
                             text = if (junk.isDirectory && junk.sizeBytes == 0L) "Empty" else FormatUtils.formatBytes(junk.sizeBytes),
                             style = MonoDataSmall.copy(fontWeight = FontWeight.SemiBold),
                         )
-                        IconButton(onClick = { onDeleteItem(junk) }) {
+                        IconButton(onClick = { pendingDelete = junk }) {
                             Icon(Icons.Rounded.DeleteOutline, contentDescription = stringResource(R.string.action_delete_file), tint = MaterialTheme.colorScheme.error)
                         }
                     }
@@ -352,6 +461,44 @@ fun SystemCleanerScreen(
                 }
             }
         }
+    }
+
+    pendingDelete?.let { junk ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete item?") },
+            text = { Text("Permanently remove \"${junk.name}\" (${junk.type.label})? This cannot be undone.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteItem(junk)
+                        pendingDelete = null
+                    },
+                ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (confirmCleanSelected) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmCleanSelected = false },
+            title = { Text("Clean ${selectedFiltered.size} selected item(s)?") },
+            text = { Text("This will permanently remove ${selectedFiltered.size} checked items totaling ${FormatUtils.formatBytes(selectedBytes)}. This cannot be undone.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmCleanSelected = false
+                        onCleanAll(selectedFiltered)
+                    },
+                ) { Text("Delete Selected", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCleanSelected = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 
@@ -400,7 +547,7 @@ fun AppCleanerScreen(
 
         if (items.isNotEmpty()) {
             ActionSummaryBar(
-                summary = "${FormatUtils.formatBytes(totalCache)} expendable cache",
+                summary = "${FormatUtils.formatBytes(totalCache)} cache (per-app clears ext. only)",
                 actionLabel = if (shizukuReady) "Trim All" else null,
                 onAction = onTrimAllCaches,
             )
@@ -420,6 +567,11 @@ fun AppCleanerScreen(
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
                 items(items, key = { it.packageName }) { item ->
+                    val detailLine = if (item.externalCacheBytes > 0L) {
+                        "${item.packageName} · ${FormatUtils.formatBytes(item.externalCacheBytes)} ext."
+                    } else {
+                        "${item.packageName} · internal only"
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -431,7 +583,7 @@ fun AppCleanerScreen(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(item.appLabel, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(item.packageName, style = MonoDataSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(detailLine, style = MonoDataSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
@@ -439,9 +591,9 @@ fun AppCleanerScreen(
                             style = MonoDataMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = palette.apps,
                         )
-                        if (shizukuReady) {
+                        if (shizukuReady && item.externalCacheBytes > 0L) {
                             IconButton(onClick = { onClearAppCache(item) }) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Clear cache", tint = palette.apps)
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Clear external cache", tint = palette.apps)
                             }
                         } else {
                             IconButton(onClick = { onOpenAppInfo(item.packageName) }) {
@@ -464,9 +616,12 @@ fun AppCleanerScreen(
 fun DeduplicatorScreen(
     groups: List<DuplicateGroup>,
     isScanning: Boolean,
+    progressProcessed: Int,
+    progressTotal: Int,
     hasSafScan: Boolean,
     onBack: () -> Unit,
     onScan: () -> Unit,
+    onCancelScan: () -> Unit,
     onPickFolder: () -> Unit,
     onInspectFile: (FileEntry) -> Unit,
     onDeleteDuplicate: (FileEntry) -> Unit,
@@ -475,6 +630,9 @@ fun DeduplicatorScreen(
     BackHandler { onBack() }
     val palette = LocalSenseiPalette.current
     val totalWasted = remember(groups) { groups.sumOf { it.wastedBytes } }
+    var keptIdByGroup by remember(groups) {
+        mutableStateOf(groups.associate { it.hashKey to it.files.firstOrNull()?.id })
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
         ToolTopBar(
@@ -484,7 +642,32 @@ fun DeduplicatorScreen(
             onBack = onBack,
             onScan = onScan,
         )
-        if (isScanning) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        if (isScanning) {
+            if (progressTotal > 0) {
+                LinearProgressIndicator(
+                    progress = { (progressProcessed.toFloat() / progressTotal.toFloat()).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = if (progressTotal > 0) "Hashing $progressProcessed / $progressTotal files…" else "Grouping files by size…",
+                    style = MonoDataSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(onClick = onCancelScan) {
+                    Text("Cancel")
+                }
+            }
+        }
 
         if (!hasSafScan) {
             PermissionHintBanner(
@@ -511,6 +694,7 @@ fun DeduplicatorScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 items(groups, key = { it.hashKey }) { group ->
+                    val keptFileId = keptIdByGroup[group.hashKey] ?: group.files.firstOrNull()?.id
                     Surface(
                         shape = MaterialTheme.shapes.large,
                         color = MaterialTheme.colorScheme.surface,
@@ -535,7 +719,8 @@ fun DeduplicatorScreen(
                                     color = MaterialTheme.colorScheme.primary,
                                 )
                             }
-                            group.files.forEachIndexed { idx, file ->
+                            group.files.forEach { file ->
+                                val isKept = file.id == keptFileId
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -549,7 +734,7 @@ fun DeduplicatorScreen(
                                         Text(file.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(file.relativePath, style = MonoDataSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
-                                    if (idx == 0) {
+                                    if (isKept) {
                                         Surface(
                                             shape = RoundedCornerShape(6.dp),
                                             color = MaterialTheme.colorScheme.primaryContainer,
@@ -561,9 +746,16 @@ fun DeduplicatorScreen(
                                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                                             )
                                         }
-                                    } else if (file.canDelete) {
-                                        IconButton(onClick = { onDeleteDuplicate(file) }) {
-                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete duplicate", tint = MaterialTheme.colorScheme.error)
+                                    } else {
+                                        TextButton(
+                                            onClick = { keptIdByGroup = keptIdByGroup + (group.hashKey to file.id) },
+                                        ) {
+                                            Text("Keep")
+                                        }
+                                        if (file.canDelete) {
+                                            IconButton(onClick = { onDeleteDuplicate(file) }) {
+                                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete duplicate", tint = MaterialTheme.colorScheme.error)
+                                            }
                                         }
                                     }
                                 }
@@ -602,6 +794,7 @@ fun AppControlScreen(
     var sortOption by remember { mutableStateOf(AppControlSort.SIZE_DESC) }
     var sortMenu by remember { mutableStateOf(false) }
     var selectedApp by remember { mutableStateOf<InstalledAppInfo?>(null) }
+    var pendingUninstall by remember { mutableStateOf<InstalledAppInfo?>(null) }
 
     val filtered = remember(apps, search, showSystem, sortOption) {
         val q = search.trim().lowercase()
@@ -813,7 +1006,14 @@ fun AppControlScreen(
                 if (!app.isSystemApp) {
                     Spacer(modifier = Modifier.height(8.dp))
                     OutlinedButton(
-                        onClick = { onUninstallApp(app.packageName); selectedApp = null },
+                        onClick = {
+                            if (shizukuReady) {
+                                pendingUninstall = app
+                            } else {
+                                onUninstallApp(app.packageName)
+                            }
+                            selectedApp = null
+                        },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
@@ -826,6 +1026,25 @@ fun AppControlScreen(
                 }
             }
         }
+    }
+
+    pendingUninstall?.let { app ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingUninstall = null },
+            title = { Text("Uninstall ${app.appLabel}?") },
+            text = { Text("This will uninstall ${app.packageName} immediately via Shizuku and remove its app data. This cannot be undone.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onUninstallApp(app.packageName)
+                        pendingUninstall = null
+                    },
+                ) { Text("Uninstall", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingUninstall = null }) { Text("Cancel") }
+            },
+        )
     }
 }
 

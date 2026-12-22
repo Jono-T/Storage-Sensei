@@ -301,39 +301,43 @@ object StorageScanner {
             val subFoldersToScan = mutableListOf<Triple<String, String, String>>()
 
             try {
-                resolver.query(childrenUri, childProjection, null, null, null)?.use { cursor ->
-                    val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                    val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                    val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                    val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                    val modCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
-                    val flagsCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
+                val cursor = resolver.query(childrenUri, childProjection, null, null, null)
+                if (cursor == null) {
+                    builder.isReadable = false
+                    skippedCount++
+                } else cursor.use { c ->
+                    val idCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val modCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    val flagsCol = c.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
 
-                    while (cursor.moveToNext()) {
+                    while (c.moveToNext()) {
                         currentCoroutineContext().ensureActive()
-                        val childId = if (idCol >= 0) cursor.getString(idCol) else null
+                        val childId = if (idCol >= 0) c.getString(idCol) else null
                         if (childId.isNullOrBlank()) continue
-                        val childName = (if (nameCol >= 0) cursor.getString(nameCol) else null)
+                        val childName = (if (nameCol >= 0) c.getString(nameCol) else null)
                             ?.takeIf { it.isNotBlank() } ?: "Unnamed"
-                        val mimeType = (if (mimeCol >= 0) cursor.getString(mimeCol) else null)
+                        val mimeType = (if (mimeCol >= 0) c.getString(mimeCol) else null)
                             ?: "application/octet-stream"
                         val childRelPath = if (relativePath.isEmpty()) childName else "$relativePath/$childName"
 
                         if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
                             subFoldersToScan.add(Triple(childId, childName, childRelPath))
                         } else {
-                            val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
-                                cursor.getLong(sizeCol).coerceAtLeast(0L)
+                            val size = if (sizeCol >= 0 && !c.isNull(sizeCol)) {
+                                c.getLong(sizeCol).coerceAtLeast(0L)
                             } else {
                                 0L
                             }
-                            val lastMod = if (modCol >= 0 && !cursor.isNull(modCol)) {
-                                cursor.getLong(modCol)
+                            val lastMod = if (modCol >= 0 && !c.isNull(modCol)) {
+                                c.getLong(modCol)
                             } else {
                                 0L
                             }
-                            val flags = if (flagsCol >= 0 && !cursor.isNull(flagsCol)) {
-                                cursor.getInt(flagsCol)
+                            val flags = if (flagsCol >= 0 && !c.isNull(flagsCol)) {
+                                c.getInt(flagsCol)
                             } else {
                                 0
                             }
@@ -384,6 +388,7 @@ object StorageScanner {
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                builder.isReadable = false
                 skippedCount++
             }
 
@@ -455,6 +460,7 @@ object StorageScanner {
                 categoryBytes = mf.rolledCategoryBytes,
                 childFolderIds = mf.childFolderIds.toList(),
                 childFileIds = mf.childFileIds.toList(),
+                isReadable = mf.isReadable,
             )
         }
 
@@ -595,12 +601,18 @@ object StorageScanner {
             val children = try {
                 dir.listFiles()
             } catch (_: SecurityException) {
+                builder.isReadable = false
                 skippedCount++
                 null
             } catch (_: Exception) {
+                builder.isReadable = false
                 skippedCount++
                 null
-            } ?: return absPath
+            }
+            if (children == null) {
+                builder.isReadable = false
+                return absPath
+            }
 
             val subDirs = ArrayList<File>()
             for (child in children) {
@@ -778,6 +790,8 @@ object StorageScanner {
 
                 if (kind == "D") {
                     ensureFolder(itemPath)
+                } else if (kind == "U") {
+                    ensureFolder(itemPath).isReadable = false
                 } else if (kind == "F") {
                     val parentPath = itemPath.substringBeforeLast('/', actualRoot).ifEmpty { actualRoot }
                     val parent = ensureFolder(parentPath)
@@ -909,6 +923,7 @@ object StorageScanner {
                 categoryBytes = mf.rolledCategoryBytes,
                 childFolderIds = mf.childFolderIds.toList(),
                 childFileIds = mf.childFileIds.toList(),
+                isReadable = mf.isReadable,
             )
         }
 
@@ -998,6 +1013,125 @@ object StorageScanner {
             folders = newFolders,
             files = newFiles,
             filesById = newFilesById,
+            scannedAtMillis = result.scannedAtMillis,
+            skippedCount = result.skippedCount,
+        )
+    }
+
+    /**
+     * Removes a batch of deleted file or folder paths/IDs from a cached scan result so the
+     * treemap, folder sizes, and subsequent junk/duplicate views stay consistent immediately.
+     */
+    fun removeItemsFromResult(
+        result: StorageScanResult,
+        removedFileIds: Set<String>,
+        removedFolderIds: Set<String>,
+    ): StorageScanResult {
+        if (removedFileIds.isEmpty() && removedFolderIds.isEmpty()) return result
+
+        // Collect all descendant folder IDs under removed folders
+        val allRemovedFolders = removedFolderIds.toMutableSet()
+        val queue = ArrayDeque<String>()
+        removedFolderIds.forEach { if (it != result.rootFolderId && result.folders.containsKey(it)) queue.addLast(it) }
+        allRemovedFolders.remove(result.rootFolderId)
+        while (queue.isNotEmpty()) {
+            val fid = queue.removeFirst()
+            val node = result.folders[fid] ?: continue
+            for (childId in node.childFolderIds) {
+                if (allRemovedFolders.add(childId)) {
+                    queue.addLast(childId)
+                }
+            }
+        }
+
+        val remainingFiles = result.files.filterNot { file ->
+            file.id in removedFileIds || file.parentFolderId in allRemovedFolders
+        }
+        val remainingFilesById = remainingFiles.associateBy { it.id }
+
+        val survivingFolders = result.folders.filterKeys { it !in allRemovedFolders }
+        val builders = survivingFolders.mapValues { (id, node) ->
+            val directFiles = node.childFileIds.filter { it in remainingFilesById }
+            val directCats = mutableMapOf<FileCategory, Long>()
+            var directBytes = 0L
+            for (fid in directFiles) {
+                val f = remainingFilesById[fid] ?: continue
+                directBytes += f.sizeBytes
+                directCats[f.category] = (directCats[f.category] ?: 0L) + f.sizeBytes
+            }
+            val childFolders = node.childFolderIds.filter { it !in allRemovedFolders && survivingFolders.containsKey(it) }
+            MutableFolder(
+                id = id,
+                documentId = node.documentId,
+                uriString = node.uriString,
+                name = node.name,
+                relativePath = node.relativePath,
+                parentId = node.parentId,
+                depth = node.depth,
+                totalBytes = directBytes,
+                directFileCount = directFiles.size,
+                directFolderCount = childFolders.size,
+                categoryBytes = directCats,
+                childFolderIds = childFolders.toMutableList(),
+                childFileIds = directFiles.toMutableList(),
+                isReadable = node.isReadable,
+            )
+        }
+
+        val byDepthDesc = builders.values.sortedByDescending { it.depth }
+        for (folder in byDepthDesc) {
+            var totalBytes = folder.totalBytes
+            var recFiles = folder.directFileCount
+            var recFolders = folder.directFolderCount
+            val mergedCats = folder.categoryBytes.toMutableMap()
+            for (childId in folder.childFolderIds) {
+                val child = builders[childId] ?: continue
+                totalBytes += child.rolledBytes
+                recFiles += child.rolledFileCount
+                recFolders += child.rolledFolderCount
+                for ((cat, bytes) in child.rolledCategoryBytes) {
+                    mergedCats[cat] = (mergedCats[cat] ?: 0L) + bytes
+                }
+            }
+            folder.rolledBytes = totalBytes
+            folder.rolledFileCount = recFiles
+            folder.rolledFolderCount = recFolders
+            folder.rolledCategoryBytes = mergedCats
+        }
+
+        val rebuiltFolders = builders.mapValues { (_, mf) ->
+            FolderNode(
+                id = mf.id,
+                documentId = mf.documentId,
+                uriString = mf.uriString,
+                name = mf.name,
+                relativePath = mf.relativePath,
+                parentId = mf.parentId,
+                depth = mf.depth,
+                totalBytes = mf.rolledBytes,
+                directFileCount = mf.directFileCount,
+                recursiveFileCount = mf.rolledFileCount,
+                directFolderCount = mf.directFolderCount,
+                recursiveFolderCount = mf.rolledFolderCount,
+                categoryBytes = mf.rolledCategoryBytes,
+                childFolderIds = mf.childFolderIds.toList(),
+                childFileIds = mf.childFileIds.toList(),
+                isReadable = mf.isReadable,
+            )
+        }
+
+        val rootTotal = rebuiltFolders[result.rootFolderId]?.totalBytes ?: 0L
+        val updatedSource = result.source.copy(
+            lastTotalBytes = rootTotal,
+            lastFileCount = remainingFiles.size,
+        )
+
+        return buildScanResult(
+            source = updatedSource,
+            rootFolderId = result.rootFolderId,
+            folders = rebuiltFolders,
+            files = remainingFiles,
+            filesById = remainingFilesById,
             scannedAtMillis = result.scannedAtMillis,
             skippedCount = result.skippedCount,
         )
@@ -1118,5 +1252,6 @@ object StorageScanner {
         var rolledFileCount: Int = 0,
         var rolledFolderCount: Int = 0,
         var rolledCategoryBytes: Map<FileCategory, Long> = emptyMap(),
+        var isReadable: Boolean = true,
     )
 }

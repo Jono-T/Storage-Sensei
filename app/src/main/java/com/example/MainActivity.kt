@@ -430,13 +430,12 @@ private fun StorageSenseiApp(
                         when (tool) {
                             SenseiTool.CORPSE_FINDER -> CorpseFinderScreen(
                                 items = uiState.corpses,
+                                statusMessage = uiState.corpseStatusMessage,
                                 isScanning = uiState.isScanningCorpses,
                                 shizukuReady = uiState.shizukuStatus.isReady,
-                                hasSafScan = uiState.activeResult != null,
                                 onBack = { viewModel.closeTool() },
                                 onScan = viewModel::scanCorpses,
                                 onConnectShizuku = { ShizukuManager.requestPermissionOrConnect(context) },
-                                onPickFolder = launchAnyFolderPicker,
                                 onDeleteItem = viewModel::deleteCorpse,
                                 onDeleteAll = viewModel::deleteAllCorpses,
                                 modifier = Modifier.weight(1f),
@@ -471,9 +470,12 @@ private fun StorageSenseiApp(
                             SenseiTool.DEDUPLICATOR -> DeduplicatorScreen(
                                 groups = uiState.duplicateGroups,
                                 isScanning = uiState.isScanningDuplicates,
+                                progressProcessed = uiState.duplicateProgressProcessed,
+                                progressTotal = uiState.duplicateProgressTotal,
                                 hasSafScan = uiState.activeResult != null,
                                 onBack = { viewModel.closeTool() },
                                 onScan = viewModel::scanDuplicates,
+                                onCancelScan = viewModel::cancelDuplicateScan,
                                 onPickFolder = launchAnyFolderPicker,
                                 onInspectFile = viewModel::inspectFile,
                                 onDeleteDuplicate = viewModel::requestDeleteFile,

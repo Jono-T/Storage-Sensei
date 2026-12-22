@@ -88,6 +88,7 @@ data class FolderNode(
     val categoryBytes: Map<FileCategory, Long>,
     val childFolderIds: List<String>,
     val childFileIds: List<String>,
+    val isReadable: Boolean = true,
 )
 
 data class CategorySummary(

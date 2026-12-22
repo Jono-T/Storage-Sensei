@@ -297,15 +297,26 @@ object ShizukuManager {
         runCatching { svc.deletePath(path) }.getOrDefault(false)
     }
 
+    suspend fun deleteEmptyDirectory(path: String): Boolean = withContext(Dispatchers.IO) {
+        val svc = shellService ?: return@withContext false
+        runCatching { svc.deleteEmptyDirectory(path) }.getOrDefault(false)
+    }
+
     suspend fun listInstalledPackageSet(): Set<String>? = withContext(Dispatchers.IO) {
-        val out = exec("pm list packages") ?: return@withContext null
-        out.lineSequence()
+        val out = exec("pm list packages")
+        parseInstalledPackages(out)
+    }
+
+    internal fun parseInstalledPackages(raw: String?): Set<String>? {
+        if (raw.isNullOrBlank() || raw.trimStart().startsWith("ERR:")) return null
+        val packages = raw.lineSequence()
             .mapNotNull { line ->
                 val trimmed = line.trim()
                 if (trimmed.startsWith("package:")) trimmed.removePrefix("package:").trim() else null
             }
             .filter { it.isNotBlank() }
             .toSet()
+        return packages.ifEmpty { null }
     }
 
     suspend fun fetchDiskStats(): DiskStatsBreakdown? = withContext(Dispatchers.IO) {

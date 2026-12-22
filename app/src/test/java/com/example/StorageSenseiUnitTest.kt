@@ -165,4 +165,111 @@ class StorageSenseiUnitTest {
         assertEquals(7000L, parsed.packageAppSizes["com.foo.bar"])
         assertEquals(1000L, parsed.packageCacheSizes["com.baz.qux"])
     }
+
+    @Test
+    fun junkClassification_andDefaultReviewSelection() {
+        val analyzer = com.example.data.SenseiToolsAnalyzer
+        assertEquals(com.example.data.JunkType.TEMP_FILE, analyzer.classifyJunkType("cache.tmp", false))
+        assertEquals(com.example.data.JunkType.LOG_FILE, analyzer.classifyJunkType("debug.log", false))
+        assertEquals(com.example.data.JunkType.BACKUP_FILE, analyzer.classifyJunkType("notes.bak", false))
+        assertEquals(com.example.data.JunkType.BACKUP_FILE, analyzer.classifyJunkType("config.old", false))
+        assertEquals(com.example.data.JunkType.LEFTOVER_APK, analyzer.classifyJunkType("app.apk", false))
+        assertEquals(null, analyzer.classifyJunkType("photo.jpg", false))
+        assertEquals(null, analyzer.classifyJunkType("cache.tmp", true))
+
+        assertTrue(analyzer.isDefaultSelectedJunk(com.example.data.JunkType.TEMP_FILE))
+        assertTrue(analyzer.isDefaultSelectedJunk(com.example.data.JunkType.LOG_FILE))
+        assertTrue(analyzer.isDefaultSelectedJunk(com.example.data.JunkType.EMPTY_FOLDER))
+        org.junit.Assert.assertFalse(analyzer.isDefaultSelectedJunk(com.example.data.JunkType.LEFTOVER_APK))
+        org.junit.Assert.assertFalse(analyzer.isDefaultSelectedJunk(com.example.data.JunkType.BACKUP_FILE))
+    }
+
+    @Test
+    fun orphanDetection_abortsOnEmptySetAndProtectsInstalledAndGms() {
+        val analyzer = com.example.data.SenseiToolsAnalyzer
+        val installed = setOf("com.android.chrome", "com.example.keyboard")
+
+        // Empty installed set must NEVER flag anything as orphan
+        org.junit.Assert.assertFalse(analyzer.isOrphanPackageCandidate("com.removed.app", emptySet()))
+        // Installed package & GMS protected
+        org.junit.Assert.assertFalse(analyzer.isOrphanPackageCandidate("com.example.keyboard", installed))
+        org.junit.Assert.assertFalse(analyzer.isOrphanPackageCandidate("com.google.android.gms", installed))
+        // Non-package directory names ignored
+        org.junit.Assert.assertFalse(analyzer.isOrphanPackageCandidate("Downloads", installed))
+        org.junit.Assert.assertFalse(analyzer.isOrphanPackageCandidate(".hidden.dir", installed))
+        // Genuine removed package candidate detected
+        assertTrue(analyzer.isOrphanPackageCandidate("com.removed.game", installed))
+    }
+
+    @Test
+    fun parseInstalledPackages_returnsNullOnErrorsOrEmpty() {
+        val mgr = com.example.shizuku.ShizukuManager
+        assertEquals(null, mgr.parseInstalledPackages(null))
+        assertEquals(null, mgr.parseInstalledPackages(""))
+        assertEquals(null, mgr.parseInstalledPackages("   \n  "))
+        assertEquals(null, mgr.parseInstalledPackages("ERR:SecurityException"))
+        assertEquals(null, mgr.parseInstalledPackages("unrelated output without prefix"))
+        assertEquals(
+            setOf("com.alpha.app", "com.beta.keyboard"),
+            mgr.parseInstalledPackages("package:com.alpha.app\npackage:com.beta.keyboard\n"),
+        )
+    }
+
+    @Test
+    fun protectedDeletePaths_blockSystemRootsAndAllowUserChildren() {
+        val allowed = com.example.shizuku.ShizukuShellService.Companion::isAllowedDeleteTarget
+        org.junit.Assert.assertFalse(allowed(""))
+        org.junit.Assert.assertFalse(allowed("/"))
+        org.junit.Assert.assertFalse(allowed("/system"))
+        org.junit.Assert.assertFalse(allowed("/data/data"))
+        org.junit.Assert.assertFalse(allowed("/storage/emulated/0"))
+        org.junit.Assert.assertFalse(allowed("/storage/emulated/0/"))
+        org.junit.Assert.assertFalse(allowed("/storage/emulated/0/Android/data"))
+        org.junit.Assert.assertFalse(allowed("/sdcard/Android/obb"))
+        org.junit.Assert.assertFalse(allowed("/storage/emulated/0/Download/../Android"))
+        org.junit.Assert.assertFalse(allowed("/storage/self/primary"))
+        assertTrue(allowed("/storage/emulated/0/Download/old.tmp"))
+        assertTrue(allowed("/storage/emulated/0/Android/data/com.removed.app"))
+        assertTrue(allowed("/sdcard/DCIM/.thumbnails"))
+    }
+
+    @Test
+    fun externalUserBytes_doesNotDoubleCountMediaBreakdown() {
+        val analyzer = com.example.data.SenseiToolsAnalyzer
+        assertEquals(500L, analyzer.computeExternalUserBytes(extTotalBytes = 500L, scannedUserBytes = 300L))
+        assertEquals(700L, analyzer.computeExternalUserBytes(extTotalBytes = 500L, scannedUserBytes = 700L))
+    }
+
+    @Test
+    fun removeItemsFromResult_removesBulkFilesAndFoldersAndPreservesReadability() {
+        val f1 = FileEntry("f1", "f1", "file:///r/a/1.tmp", "1.tmp", "text/plain", 100L, 1L, FileCategory.OTHER, "a", "a/1.tmp", true)
+        val f2 = FileEntry("f2", "f2", "file:///r/keep.jpg", "keep.jpg", "image/jpeg", 400L, 1L, FileCategory.IMAGES, "root", "keep.jpg", true)
+        val sub = FolderNode("a", "a", "file:///r/a", "a", "a", "root", 1, 100L, 1, 1, 0, 0, mapOf(FileCategory.OTHER to 100L), emptyList(), listOf("f1"), isReadable = true)
+        val locked = FolderNode("locked", "locked", "file:///r/locked", "locked", "locked", "root", 1, 0L, 0, 0, 0, 0, emptyMap(), emptyList(), emptyList(), isReadable = false)
+        val root = FolderNode(
+            "root", "root", "file:///r", "Phone", "", null, 0, 500L, 1, 2, 2, 2,
+            mapOf(FileCategory.OTHER to 100L, FileCategory.IMAGES to 400L),
+            listOf("a", "locked"), listOf("f2"), isReadable = true,
+        )
+        val scan = StorageScanResult(
+            source = ScannedSource("file:///r", "Phone", false, 1L, 500L, 2),
+            rootFolderId = "root",
+            totalBytes = 500L,
+            totalFiles = 2,
+            totalFolders = 2,
+            scannedAtMillis = 1L,
+            folders = mapOf("root" to root, "a" to sub, "locked" to locked),
+            files = listOf(f1, f2),
+            filesById = mapOf("f1" to f1, "f2" to f2),
+            categorySummaries = emptyList(),
+            largestFileSize = 400L,
+            insight = null,
+        )
+
+        val updated = StorageScanner.removeItemsFromResult(scan, removedFileIds = emptySet(), removedFolderIds = setOf("a"))
+        assertEquals(400L, updated.totalBytes)
+        assertEquals(1, updated.totalFiles)
+        assertEquals(null, updated.folders["a"])
+        org.junit.Assert.assertFalse(updated.folders["locked"]?.isReadable == true)
+    }
 }

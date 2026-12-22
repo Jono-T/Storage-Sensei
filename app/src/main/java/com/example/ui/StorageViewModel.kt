@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AppCacheItem
 import com.example.data.CorpseEntry
+import com.example.data.CorpseScanOutcome
 import com.example.data.DuplicateGroup
 import com.example.data.FileCategory
 import com.example.data.FileEntry
@@ -17,6 +18,7 @@ import com.example.data.FolderSortOption
 import com.example.data.FormatUtils
 import com.example.data.InstalledAppInfo
 import com.example.data.JunkItem
+import com.example.data.JunkType
 import com.example.data.PrimaryStorageBreakdown
 import com.example.data.ScanProgress
 import com.example.data.ScannedSource
@@ -81,6 +83,7 @@ data class MainUiState(
 
     // Tool states
     val corpses: List<CorpseEntry> = emptyList(),
+    val corpseStatusMessage: String? = null,
     val isScanningCorpses: Boolean = false,
     val junkItems: List<JunkItem> = emptyList(),
     val isScanningJunk: Boolean = false,
@@ -88,6 +91,8 @@ data class MainUiState(
     val isScanningCaches: Boolean = false,
     val duplicateGroups: List<DuplicateGroup> = emptyList(),
     val isScanningDuplicates: Boolean = false,
+    val duplicateProgressProcessed: Int = 0,
+    val duplicateProgressTotal: Int = 0,
     val installedApps: List<InstalledAppInfo> = emptyList(),
     val isLoadingApps: Boolean = false,
 
@@ -146,6 +151,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
     private var scanJob: Job? = null
+    private var duplicateJob: Job? = null
 
     init {
         ShizukuManager.init(application)
@@ -244,26 +250,92 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
 
     fun scanCorpses() {
         if (_uiState.value.isScanningCorpses) return
-        _uiState.update { it.copy(isScanningCorpses = true) }
+        _uiState.update { it.copy(isScanningCorpses = true, corpseStatusMessage = null) }
         viewModelScope.launch {
-            val found = SenseiToolsAnalyzer.scanCorpses(getApplication(), _uiState.value.activeResult)
-            _uiState.update { it.copy(corpses = found, isScanningCorpses = false) }
+            when (val outcome = SenseiToolsAnalyzer.scanCorpses(getApplication(), _uiState.value.activeResult)) {
+                is CorpseScanOutcome.Success -> _uiState.update {
+                    it.copy(corpses = outcome.items, corpseStatusMessage = null, isScanningCorpses = false)
+                }
+                is CorpseScanOutcome.Unavailable -> _uiState.update {
+                    it.copy(corpses = emptyList(), corpseStatusMessage = outcome.reason, isScanningCorpses = false)
+                }
+            }
+        }
+    }
+
+    private suspend fun deleteStorageTarget(
+        isShizukuPath: Boolean,
+        path: String,
+        safUriString: String?,
+        isEmptyFolderOnly: Boolean,
+    ): Boolean = withContext(Dispatchers.IO) {
+        when {
+            isShizukuPath -> {
+                if (isEmptyFolderOnly) ShizukuManager.deleteEmptyDirectory(path)
+                else ShizukuManager.deletePath(path)
+            }
+            safUriString != null -> {
+                val parsed = Uri.parse(safUriString)
+                if (parsed.scheme == "file") {
+                    val f = parsed.path?.let { java.io.File(it) } ?: return@withContext false
+                    runCatching {
+                        if (!f.exists()) true
+                        else if (isEmptyFolderOnly) {
+                            f.isDirectory && f.listFiles()?.isEmpty() == true && f.delete()
+                        } else {
+                            f.deleteRecursively()
+                        }
+                    }.getOrDefault(false)
+                } else {
+                    runCatching {
+                        DocumentsContract.deleteDocument(getApplication<Application>().contentResolver, parsed)
+                    }.getOrDefault(false)
+                }
+            }
+            else -> false
+        }
+    }
+
+    private fun syncRemovedIdsIntoActiveScan(
+        removedFileIds: Set<String>,
+        removedFolderIds: Set<String>,
+    ) {
+        val activeUri = _uiState.value.activeSourceUri ?: return
+        val activeResult = _uiState.value.cachedResults[activeUri] ?: return
+        val updatedResult = StorageScanner.removeItemsFromResult(
+            result = activeResult,
+            removedFileIds = removedFileIds,
+            removedFolderIds = removedFolderIds,
+        )
+        val updatedSources = _uiState.value.savedSources.map {
+            if (it.treeUri == activeUri) updatedResult.source else it
+        }
+        StorageScanner.saveSources(getApplication(), updatedSources)
+        val updatedDupes = _uiState.value.duplicateGroups.mapNotNull { group ->
+            val left = group.files.filterNot { it.id in removedFileIds }
+            if (left.size >= 2) group.copy(files = left) else null
+        }
+        _uiState.update {
+            it.copy(
+                cachedResults = it.cachedResults + (activeUri to updatedResult),
+                savedSources = updatedSources,
+                duplicateGroups = updatedDupes,
+            )
         }
     }
 
     fun deleteCorpse(entry: CorpseEntry) {
         viewModelScope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                when {
-                    entry.isShizukuPath -> ShizukuManager.deletePath(entry.path)
-                    entry.safUriString != null -> runCatching {
-                        DocumentsContract.deleteDocument(getApplication<Application>().contentResolver, Uri.parse(entry.safUriString))
-                    }.getOrDefault(false)
-                    else -> false
-                }
-            }
+            val ok = deleteStorageTarget(
+                isShizukuPath = entry.isShizukuPath,
+                path = entry.path,
+                safUriString = entry.safUriString,
+                isEmptyFolderOnly = false,
+            )
             if (ok) {
+                val rawId = entry.id.removePrefix("shz:").removePrefix("saf:")
                 _uiState.update { it.copy(corpses = it.corpses.filterNot { c -> c.id == entry.id }) }
+                syncRemovedIdsIntoActiveScan(emptySet(), setOf(rawId))
                 _messages.tryEmit("Removed ${entry.packageName} (${FormatUtils.formatBytes(entry.sizeBytes)})")
                 refreshPrimaryStorage()
             } else {
@@ -278,22 +350,22 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             var removed = 0
             val removedIds = mutableSetOf<String>()
+            val removedRawFolders = mutableSetOf<String>()
             for (entry in targets) {
-                val ok = withContext(Dispatchers.IO) {
-                    when {
-                        entry.isShizukuPath -> ShizukuManager.deletePath(entry.path)
-                        entry.safUriString != null -> runCatching {
-                            DocumentsContract.deleteDocument(getApplication<Application>().contentResolver, Uri.parse(entry.safUriString))
-                        }.getOrDefault(false)
-                        else -> false
-                    }
-                }
+                val ok = deleteStorageTarget(
+                    isShizukuPath = entry.isShizukuPath,
+                    path = entry.path,
+                    safUriString = entry.safUriString,
+                    isEmptyFolderOnly = false,
+                )
                 if (ok) {
                     removed++
                     removedIds.add(entry.id)
+                    removedRawFolders.add(entry.id.removePrefix("shz:").removePrefix("saf:"))
                 }
             }
             _uiState.update { it.copy(corpses = it.corpses.filterNot { c -> c.id in removedIds }) }
+            syncRemovedIdsIntoActiveScan(emptySet(), removedRawFolders)
             _messages.tryEmit("Cleaned $removed orphaned folder(s).")
             refreshPrimaryStorage()
         }
@@ -310,17 +382,20 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
 
     fun deleteJunkItem(item: JunkItem) {
         viewModelScope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                when {
-                    item.isShizukuPath -> ShizukuManager.deletePath(item.path)
-                    item.safUriString != null -> runCatching {
-                        DocumentsContract.deleteDocument(getApplication<Application>().contentResolver, Uri.parse(item.safUriString))
-                    }.getOrDefault(false)
-                    else -> false
-                }
-            }
+            val ok = deleteStorageTarget(
+                isShizukuPath = item.isShizukuPath,
+                path = item.path,
+                safUriString = item.safUriString,
+                isEmptyFolderOnly = item.type == JunkType.EMPTY_FOLDER,
+            )
             if (ok) {
+                val rawId = item.id.removePrefix("shz:").removePrefix("saf:")
                 _uiState.update { it.copy(junkItems = it.junkItems.filterNot { j -> j.id == item.id }) }
+                if (item.isDirectory) {
+                    syncRemovedIdsIntoActiveScan(emptySet(), setOf(rawId))
+                } else {
+                    syncRemovedIdsIntoActiveScan(setOf(rawId), emptySet())
+                }
                 _messages.tryEmit("Deleted ${item.name}")
                 refreshPrimaryStorage()
             } else {
@@ -334,22 +409,24 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             var count = 0
             val removedIds = mutableSetOf<String>()
+            val removedFiles = mutableSetOf<String>()
+            val removedFolders = mutableSetOf<String>()
             for (item in items) {
-                val ok = withContext(Dispatchers.IO) {
-                    when {
-                        item.isShizukuPath -> ShizukuManager.deletePath(item.path)
-                        item.safUriString != null -> runCatching {
-                            DocumentsContract.deleteDocument(getApplication<Application>().contentResolver, Uri.parse(item.safUriString))
-                        }.getOrDefault(false)
-                        else -> false
-                    }
-                }
+                val ok = deleteStorageTarget(
+                    isShizukuPath = item.isShizukuPath,
+                    path = item.path,
+                    safUriString = item.safUriString,
+                    isEmptyFolderOnly = item.type == JunkType.EMPTY_FOLDER,
+                )
                 if (ok) {
                     count++
                     removedIds.add(item.id)
+                    val rawId = item.id.removePrefix("shz:").removePrefix("saf:")
+                    if (item.isDirectory) removedFolders.add(rawId) else removedFiles.add(rawId)
                 }
             }
             _uiState.update { it.copy(junkItems = it.junkItems.filterNot { j -> j.id in removedIds }) }
+            syncRemovedIdsIntoActiveScan(removedFiles, removedFolders)
             _messages.tryEmit("Cleaned $count item(s).")
             refreshPrimaryStorage()
         }
@@ -379,25 +456,96 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
 
     fun clearAppCache(packageName: String) {
         viewModelScope.launch {
+            val existing = _uiState.value.appCaches.firstOrNull { it.packageName == packageName }
+            if (existing != null && existing.externalCacheBytes <= 0L) {
+                _messages.tryEmit("No external cache for $packageName. Use Trim All or App Info to clear internal cache.")
+                return@launch
+            }
             val ok = ShizukuManager.clearAppCacheViaShell(packageName)
             if (ok) {
                 _uiState.update { state ->
-                    state.copy(appCaches = state.appCaches.filterNot { it.packageName == packageName })
+                    state.copy(
+                        appCaches = state.appCaches.mapNotNull { item ->
+                            if (item.packageName != packageName) {
+                                item
+                            } else {
+                                val remaining = (item.cacheBytes - item.externalCacheBytes).coerceAtLeast(0L)
+                                if (remaining > 0L) {
+                                    item.copy(cacheBytes = remaining, externalCacheBytes = 0L)
+                                } else {
+                                    null
+                                }
+                            }
+                        }
+                    )
                 }
-                _messages.tryEmit("Cleared cache for $packageName")
+                val hasInternalLeft = existing != null && (existing.cacheBytes - existing.externalCacheBytes) > 0L
+                _messages.tryEmit(
+                    if (hasInternalLeft) {
+                        "Cleared external cache for $packageName (internal cache remains — use Trim All or App Info)."
+                    } else {
+                        "Cleared external cache for $packageName."
+                    }
+                )
                 refreshPrimaryStorage()
             } else {
-                _messages.tryEmit("Could not clear cache for $packageName.")
+                _messages.tryEmit("Could not clear external cache for $packageName.")
             }
         }
     }
 
     fun scanDuplicates() {
         if (_uiState.value.isScanningDuplicates) return
-        _uiState.update { it.copy(isScanningDuplicates = true) }
-        viewModelScope.launch {
-            val groups = SenseiToolsAnalyzer.findDuplicates(getApplication(), _uiState.value.activeResult)
-            _uiState.update { it.copy(duplicateGroups = groups, isScanningDuplicates = false) }
+        duplicateJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isScanningDuplicates = true,
+                duplicateProgressProcessed = 0,
+                duplicateProgressTotal = 0,
+            )
+        }
+        duplicateJob = viewModelScope.launch {
+            try {
+                val groups = SenseiToolsAnalyzer.findDuplicates(
+                    context = getApplication(),
+                    safResult = _uiState.value.activeResult,
+                ) { processed, total ->
+                    _uiState.update {
+                        it.copy(
+                            duplicateProgressProcessed = processed,
+                            duplicateProgressTotal = total,
+                        )
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        duplicateGroups = groups,
+                        isScanningDuplicates = false,
+                        duplicateProgressProcessed = 0,
+                        duplicateProgressTotal = 0,
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isScanningDuplicates = false,
+                        duplicateProgressProcessed = 0,
+                        duplicateProgressTotal = 0,
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelDuplicateScan() {
+        duplicateJob?.cancel()
+        duplicateJob = null
+        _uiState.update {
+            it.copy(
+                isScanningDuplicates = false,
+                duplicateProgressProcessed = 0,
+                duplicateProgressTotal = 0,
+            )
         }
     }
 
@@ -520,6 +668,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                 StorageScanner.saveSources(ctx, updatedSources)
 
                 refreshVolumes()
+                duplicateJob?.cancel()
                 _uiState.update {
                     it.copy(
                         savedSources = updatedSources,
@@ -530,6 +679,10 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                         selectedTreemapItemId = null,
                         selectedCategoryDetail = null,
                         scanState = ScanState.Idle,
+                        corpses = emptyList(),
+                        junkItems = emptyList(),
+                        duplicateGroups = emptyList(),
+                        isScanningDuplicates = false,
                     )
                 }
                 refreshPrimaryStorage()
@@ -546,6 +699,8 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         val uri = Uri.parse(source.treeUri)
         val cached = _uiState.value.cachedResults[source.treeUri]
         if (cached != null) {
+            val sourceChanged = _uiState.value.activeSourceUri != source.treeUri
+            if (sourceChanged) duplicateJob?.cancel()
             _uiState.update {
                 it.copy(
                     activeSourceUri = source.treeUri,
@@ -554,6 +709,10 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                     selectedTreemapItemId = null,
                     selectedCategoryDetail = null,
                     scanState = ScanState.Idle,
+                    corpses = if (sourceChanged) emptyList() else it.corpses,
+                    junkItems = if (sourceChanged) emptyList() else it.junkItems,
+                    duplicateGroups = if (sourceChanged) emptyList() else it.duplicateGroups,
+                    isScanningDuplicates = if (sourceChanged) false else it.isScanningDuplicates,
                 )
             }
             refreshPrimaryStorage()
@@ -645,6 +804,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                 StorageScanner.saveSources(ctx, updatedSources)
 
                 refreshVolumes()
+                duplicateJob?.cancel()
                 _uiState.update {
                     it.copy(
                         savedSources = updatedSources,
@@ -655,6 +815,10 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                         selectedTreemapItemId = null,
                         selectedCategoryDetail = null,
                         scanState = ScanState.Idle,
+                        corpses = emptyList(),
+                        junkItems = emptyList(),
+                        duplicateGroups = emptyList(),
+                        isScanningDuplicates = false,
                     )
                 }
                 refreshPrimaryStorage()

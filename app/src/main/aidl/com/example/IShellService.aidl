@@ -10,4 +10,5 @@ interface IShellService {
     String nextScanChunk(int scanId, int maxLines) = 6;
     void closeScan(int scanId) = 7;
     int getUid() = 8;
+    boolean deleteEmptyDirectory(String path) = 9;
 }

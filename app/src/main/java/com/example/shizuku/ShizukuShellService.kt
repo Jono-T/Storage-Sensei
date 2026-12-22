@@ -16,13 +16,24 @@ import kotlin.system.exitProcess
  */
 class ShizukuShellService : com.example.IShellService.Stub() {
 
-    private val protectedExactPaths = setOf(
-        "", "/", "/system", "/data", "/data/data", "/data/user", "/data/user/0",
-        "/storage", "/storage/emulated", "/storage/emulated/0", "/sdcard",
-        "/storage/emulated/0/Android", "/storage/emulated/0/Android/data",
-        "/storage/emulated/0/Android/obb", "/storage/emulated/0/Android/media",
-        "/sdcard/Android", "/sdcard/Android/data", "/sdcard/Android/obb",
-    )
+    companion object {
+        private val protectedExactPaths = setOf(
+            "", "/", "/system", "/data", "/data/data", "/data/user", "/data/user/0",
+            "/storage", "/storage/emulated", "/storage/emulated/0", "/sdcard",
+            "/storage/self", "/storage/self/primary",
+            "/storage/emulated/0/Android", "/storage/emulated/0/Android/data",
+            "/storage/emulated/0/Android/obb", "/storage/emulated/0/Android/media",
+            "/sdcard/Android", "/sdcard/Android/data", "/sdcard/Android/obb",
+            "/sdcard/Android/media",
+        )
+
+        internal fun isAllowedDeleteTarget(rawPath: String): Boolean {
+            val normalized = rawPath.trim().trimEnd('/')
+            if (normalized in protectedExactPaths) return false
+            if (normalized.contains("/../") || normalized.endsWith("/..")) return false
+            return normalized.startsWith("/storage/") || normalized.startsWith("/sdcard/")
+        }
+    }
 
     private val scanIdGen = AtomicInteger(1)
     private val activeScans = ConcurrentHashMap<Int, ScanCursor>()
@@ -127,7 +138,13 @@ class ShizukuShellService : com.example.IShellService.Stub() {
                         dir.listFiles()
                     } catch (_: Exception) {
                         null
-                    } ?: continue
+                    }
+                    if (children == null) {
+                        // Emit explicit unreadable marker so callers never treat it as empty
+                        sb.append("U\t0\t0\t").append(dir.absolutePath).append('\n')
+                        emitted++
+                        continue
+                    }
 
                     // Emit folder marker so empty folders and root alias are always reported
                     sb.append("D\t0\t0\t").append(dir.absolutePath).append('\n')
@@ -197,12 +214,26 @@ class ShizukuShellService : com.example.IShellService.Stub() {
 
     override fun deletePath(path: String): Boolean {
         val normalized = path.trim().trimEnd('/')
-        if (normalized in protectedExactPaths) return false
-        if (!normalized.startsWith("/storage/") && !normalized.startsWith("/sdcard/")) return false
+        if (!isAllowedDeleteTarget(normalized)) return false
         return try {
             val target = File(normalized)
             if (!target.exists()) return true
             target.deleteRecursively()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    override fun deleteEmptyDirectory(path: String): Boolean {
+        val normalized = path.trim().trimEnd('/')
+        if (!isAllowedDeleteTarget(normalized)) return false
+        return try {
+            val target = File(normalized)
+            if (!target.exists()) return true
+            if (!target.isDirectory) return false
+            val children = target.listFiles() ?: return false
+            if (children.isNotEmpty()) return false
+            target.delete()
         } catch (_: Exception) {
             false
         }
