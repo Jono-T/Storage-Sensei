@@ -1,8 +1,13 @@
 package com.example.ui.components
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -54,6 +59,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -191,7 +198,7 @@ fun StorageVolumeCard(
                             FormatUtils.formatBytes(volume.totalBytes),
                         )
                     } else {
-                        "Tap to browse & scan"
+                        stringResource(R.string.tap_to_browse_scan)
                     },
                     style = MonoDataSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -321,6 +328,10 @@ fun BreadcrumbBar(
     val scrollState = rememberScrollState()
     val palette = LocalSenseiPalette.current
 
+    LaunchedEffect(stack.size, stack.lastOrNull(), scrollState.maxValue) {
+        scrollState.animateScrollTo(scrollState.maxValue)
+    }
+
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -397,10 +408,15 @@ fun SegmentedCategoryBar(
     ) {
         if (totalBytes <= 0L || nonZero.isEmpty()) return@Row
         nonZero.forEach { (category, bytes) ->
-            val weight = (bytes.toFloat() / totalBytes.toFloat()).coerceAtLeast(0.01f)
+            val targetWeight = (bytes.toFloat() / totalBytes.toFloat()).coerceAtLeast(0.01f)
+            val animatedWeight by animateFloatAsState(
+                targetValue = targetWeight,
+                animationSpec = spring(stiffness = Spring.StiffnessLow),
+                label = "seg_weight_${category.name}",
+            )
             Box(
                 modifier = Modifier
-                    .weight(weight)
+                    .weight(animatedWeight.coerceAtLeast(0.005f))
                     .fillMaxHeight()
                     .background(palette.colorFor(category))
             )
@@ -421,6 +437,7 @@ fun SegmentedSummaryBar(
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun FileRowItem(
     file: FileEntry,
@@ -428,6 +445,7 @@ fun FileRowItem(
     showPath: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val palette = LocalSenseiPalette.current
     val catColor = palette.colorFor(file.category)
@@ -438,7 +456,10 @@ fun FileRowItem(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
             .testTag("file_row_${file.id}"),
         color = Color.Transparent,
     ) {
@@ -462,7 +483,7 @@ fun FileRowItem(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     val subtitle = if (showPath) {
-                        val folderPart = file.relativePath.substringBeforeLast('/', missingDelimiterValue = "Root")
+                        val folderPart = file.relativePath.substringBeforeLast('/', missingDelimiterValue = stringResource(R.string.label_root))
                         "$folderPart · ${FormatUtils.formatDate(file.lastModified)}"
                     } else {
                         "${stringResource(file.category.labelRes)} · ${FormatUtils.formatDate(file.lastModified)}"
@@ -764,6 +785,8 @@ fun EmptyFilterState(
     title: String,
     subtitle: String,
     modifier: Modifier = Modifier,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
 ) {
     val palette = LocalSenseiPalette.current
     Column(
@@ -798,5 +821,18 @@ fun EmptyFilterState(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (actionLabel != null && onAction != null) {
+            Spacer(modifier = Modifier.height(14.dp))
+            OutlinedButton(
+                onClick = onAction,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("empty_state_action_button"),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, palette.hairline),
+            ) {
+                Text(actionLabel)
+            }
+        }
     }
 }

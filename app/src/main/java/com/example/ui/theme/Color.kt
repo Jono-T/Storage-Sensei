@@ -57,3 +57,8 @@ val HeatLowDark = Color(0xFF1E3A4C)
 val HeatMidDark = Color(0xFF0D9488)
 val HeatHighDark = Color(0xFFF59E0B)
 val HeatMaxDark = Color(0xFFFF5E7E)
+
+val HeatLowLight = Color(0xFF0E7490)
+val HeatMidLight = Color(0xFF0D9488)
+val HeatHighLight = Color(0xFFD97706)
+val HeatMaxLight = Color(0xFFE11D48)

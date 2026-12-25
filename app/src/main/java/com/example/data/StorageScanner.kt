@@ -16,6 +16,9 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 
 object StorageScanner {
 
@@ -248,7 +251,6 @@ object StorageScanner {
 
         val visitedDocIds = HashSet<String>()
         val allFiles = ArrayList<FileEntry>(512)
-        val filesById = HashMap<String, FileEntry>(512)
         val folderBuilders = LinkedHashMap<String, MutableFolder>()
 
         var filesScanned = 0
@@ -359,7 +361,6 @@ object StorageScanner {
                                 canDelete = canDelete,
                             )
                             allFiles.add(entry)
-                            filesById[entry.id] = entry
                             builder.childFileIds.add(entry.id)
                             builder.directFileCount++
                             builder.totalBytes += size
@@ -491,7 +492,6 @@ object StorageScanner {
             rootFolderId = rootFolderId,
             folders = immutableFolders,
             files = allFiles,
-            filesById = filesById,
             scannedAtMillis = scannedAt,
             skippedCount = skippedCount,
         )
@@ -553,7 +553,6 @@ object StorageScanner {
         val rootAbs = rootDir.absolutePath.trimEnd('/')
         val visitedCanonical = HashSet<String>(1024)
         val allFiles = ArrayList<FileEntry>(4096)
-        val filesById = HashMap<String, FileEntry>(4096)
         val folderBuilders = LinkedHashMap<String, MutableFolder>(512)
 
         var filesScanned = 0
@@ -562,13 +561,21 @@ object StorageScanner {
         var skippedCount = 0
         var lastProgressEmit = 0L
 
-        suspend fun walk(dir: File, parentId: String?, depth: Int): String? {
+        suspend fun walk(dir: File, parentId: String?, depth: Int, knownDir: Boolean): String? {
             currentCoroutineContext().ensureActive()
             if (depth > MAX_SCAN_DEPTH) return null
-            val canonical = runCatching { dir.canonicalPath }.getOrNull() ?: dir.absolutePath
-            if (!visitedCanonical.add(canonical)) return null
-
             val absPath = dir.absolutePath.trimEnd('/')
+            val visitKey = if (depth == 0) {
+                runCatching { dir.canonicalPath }.getOrNull() ?: absPath
+            } else {
+                absPath
+            }
+            if (!visitedCanonical.add(visitKey)) return null
+            if (!knownDir && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val isSym = runCatching { Files.isSymbolicLink(dir.toPath()) }.getOrDefault(false)
+                if (isSym) return null
+            }
+
             val relPath = if (absPath == rootAbs) "" else absPath.removePrefix("$rootAbs/")
             val name = if (absPath == rootAbs) displayName else dir.name.ifBlank { absPath }
 
@@ -614,19 +621,43 @@ object StorageScanner {
                 return absPath
             }
 
+            val mimeMap = android.webkit.MimeTypeMap.getSingleton()
             val subDirs = ArrayList<File>()
             for (child in children) {
                 currentCoroutineContext().ensureActive()
-                if (child.isDirectory) {
+                val isDir: Boolean
+                val isFile: Boolean
+                val isSymlink: Boolean
+                val size: Long
+                val lastMod: Long
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val attrs = runCatching {
+                        Files.readAttributes(
+                            child.toPath(),
+                            BasicFileAttributes::class.java,
+                            LinkOption.NOFOLLOW_LINKS,
+                        )
+                    }.getOrNull() ?: continue
+                    isSymlink = attrs.isSymbolicLink
+                    isDir = attrs.isDirectory
+                    isFile = attrs.isRegularFile
+                    size = attrs.size().coerceAtLeast(0L)
+                    lastMod = attrs.lastModifiedTime().toMillis()
+                } else {
+                    isSymlink = false
+                    isDir = child.isDirectory
+                    isFile = !isDir && child.isFile
+                    size = if (isFile) child.length().coerceAtLeast(0L) else 0L
+                    lastMod = if (isFile) child.lastModified() else 0L
+                }
+                if (isSymlink) continue
+                if (isDir) {
                     subDirs.add(child)
-                } else if (child.isFile) {
+                } else if (isFile) {
                     val childAbs = child.absolutePath
                     val childRel = childAbs.removePrefix("$rootAbs/")
                     val childName = child.name.ifBlank { "Unnamed" }
-                    val size = child.length().coerceAtLeast(0L)
-                    val lastMod = child.lastModified()
-                    val mime = android.webkit.MimeTypeMap.getSingleton()
-                        .getMimeTypeFromExtension(FormatUtils.fileExtension(childName))
+                    val mime = mimeMap.getMimeTypeFromExtension(FormatUtils.fileExtension(childName))
                         ?: "application/octet-stream"
                     val category = FormatUtils.classifyFile(childName, mime)
 
@@ -644,7 +675,6 @@ object StorageScanner {
                         canDelete = true,
                     )
                     allFiles.add(entry)
-                    filesById[entry.id] = entry
                     builder.childFileIds.add(entry.id)
                     builder.directFileCount++
                     builder.totalBytes += size
@@ -671,7 +701,7 @@ object StorageScanner {
             }
 
             for (sub in subDirs) {
-                val subId = walk(sub, absPath, depth + 1)
+                val subId = walk(sub, absPath, depth + 1, knownDir = true)
                 if (subId != null) {
                     builder.childFolderIds.add(subId)
                     builder.directFolderCount++
@@ -680,7 +710,7 @@ object StorageScanner {
             return absPath
         }
 
-        val rootFolderId = walk(rootDir, null, 0) ?: rootAbs
+        val rootFolderId = walk(rootDir, null, 0, knownDir = false) ?: rootAbs
 
         finalizeDirectScanResult(
             rootFolderId = rootFolderId,
@@ -689,7 +719,6 @@ object StorageScanner {
             isExternal = isExternal,
             folderBuilders = folderBuilders,
             allFiles = allFiles,
-            filesById = filesById,
             filesScanned = filesScanned,
             foldersScanned = foldersScanned,
             bytesIndexed = bytesIndexed,
@@ -725,7 +754,6 @@ object StorageScanner {
         )
 
         val allFiles = ArrayList<FileEntry>(4096)
-        val filesById = HashMap<String, FileEntry>(4096)
         val folderBuilders = LinkedHashMap<String, MutableFolder>(512)
         var actualRoot = rootAbs
         var rootResolved = false
@@ -764,8 +792,7 @@ object StorageScanner {
             chunk.lineSequence().forEach { line ->
                 currentCoroutineContext().ensureActive()
                 if (line.isBlank()) return@forEach
-                val parts = line.split('\t', limit = 4)
-                if (parts.size != 4) return@forEach
+                val parts = com.example.shizuku.ShizukuWireCodec.decodeRecord(line, 4) ?: return@forEach
                 val kind = parts[0]
                 val size = parts[1].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                 val modMillis = parts[2].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
@@ -816,7 +843,6 @@ object StorageScanner {
                         canDelete = true,
                     )
                     allFiles.add(entry)
-                    filesById[entry.id] = entry
                     parent.childFileIds.add(entry.id)
                     parent.directFileCount++
                     parent.totalBytes += size
@@ -861,7 +887,6 @@ object StorageScanner {
                 isExternal = isExternal,
                 folderBuilders = folderBuilders,
                 allFiles = allFiles,
-                filesById = filesById,
                 filesScanned = filesScanned,
                 foldersScanned = folderBuilders.size,
                 bytesIndexed = bytesIndexed,
@@ -878,7 +903,6 @@ object StorageScanner {
         isExternal: Boolean,
         folderBuilders: Map<String, MutableFolder>,
         allFiles: List<FileEntry>,
-        filesById: Map<String, FileEntry>,
         filesScanned: Int,
         foldersScanned: Int,
         bytesIndexed: Long,
@@ -953,7 +977,6 @@ object StorageScanner {
             rootFolderId = rootFolderId,
             folders = immutableFolders,
             files = allFiles,
-            filesById = filesById,
             scannedAtMillis = scannedAt,
             skippedCount = skippedCount,
         )
@@ -979,7 +1002,6 @@ object StorageScanner {
         if (!result.filesById.containsKey(file.id)) return result
 
         val newFiles = result.files.filterNot { it.id == file.id }
-        val newFilesById = result.filesById.toMutableMap().apply { remove(file.id) }
         val newFolders = result.folders.toMutableMap()
 
         var cursorId: String? = file.parentFolderId
@@ -1012,9 +1034,9 @@ object StorageScanner {
             rootFolderId = result.rootFolderId,
             folders = newFolders,
             files = newFiles,
-            filesById = newFilesById,
             scannedAtMillis = result.scannedAtMillis,
             skippedCount = result.skippedCount,
+            alreadySortedBySizeDesc = true,
         )
     }
 
@@ -1131,26 +1153,26 @@ object StorageScanner {
             rootFolderId = result.rootFolderId,
             folders = rebuiltFolders,
             files = remainingFiles,
-            filesById = remainingFilesById,
             scannedAtMillis = result.scannedAtMillis,
             skippedCount = result.skippedCount,
+            alreadySortedBySizeDesc = true,
         )
     }
 
-    private fun buildScanResult(
+    internal fun buildScanResult(
         source: ScannedSource,
         rootFolderId: String,
         folders: Map<String, FolderNode>,
         files: List<FileEntry>,
-        filesById: Map<String, FileEntry>,
         scannedAtMillis: Long,
         skippedCount: Int,
+        alreadySortedBySizeDesc: Boolean = false,
     ): StorageScanResult {
         val totalBytes = folders[rootFolderId]?.totalBytes ?: files.sumOf { it.sizeBytes }
-        val sortedBySize = files.sortedByDescending { it.sizeBytes }
+        val sortedBySize = if (alreadySortedBySizeDesc) files else files.sortedByDescending { it.sizeBytes }
         val largestFileSize = sortedBySize.firstOrNull()?.sizeBytes ?: 0L
 
-        val grouped = files.groupBy { it.category }
+        val grouped = sortedBySize.groupBy { it.category }
         val categorySummaries = FileCategory.entries.map { cat ->
             val catFiles = grouped[cat].orEmpty()
             val catBytes = catFiles.sumOf { it.sizeBytes }
@@ -1161,7 +1183,7 @@ object StorageScanner {
                 fileCount = count,
                 averageBytes = if (count > 0) catBytes / count else 0L,
                 shareFraction = if (totalBytes > 0L) (catBytes.toDouble() / totalBytes.toDouble()).toFloat() else 0f,
-                largestFile = catFiles.maxByOrNull { it.sizeBytes },
+                largestFile = catFiles.firstOrNull(),
             )
         }.sortedByDescending { it.totalBytes }
 
@@ -1171,12 +1193,11 @@ object StorageScanner {
             source = source,
             rootFolderId = rootFolderId,
             totalBytes = totalBytes,
-            totalFiles = files.size,
+            totalFiles = sortedBySize.size,
             totalFolders = (folders.size - 1).coerceAtLeast(0),
             scannedAtMillis = scannedAtMillis,
             folders = folders,
             files = sortedBySize,
-            filesById = filesById,
             categorySummaries = categorySummaries,
             largestFileSize = largestFileSize,
             insight = insight,

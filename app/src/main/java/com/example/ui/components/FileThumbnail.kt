@@ -3,6 +3,13 @@ package com.example.ui.components
 import android.content.Context
 import android.graphics.drawable.Drawable
 import android.net.Uri
+import android.util.LruCache
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -22,7 +29,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -69,6 +79,47 @@ object SenseiImageLoader {
     }
 }
 
+private object AppIconCache {
+    private val cache = LruCache<String, ImageBitmap>(120)
+
+    fun get(packageName: String): ImageBitmap? = cache.get(packageName)
+
+    fun put(packageName: String, bitmap: ImageBitmap) {
+        cache.put(packageName, bitmap)
+    }
+}
+
+@Composable
+fun ShimmerBox(
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 8.dp,
+) {
+    val palette = LocalSenseiPalette.current
+    val transition = rememberInfiniteTransition(label = "shimmer")
+    val shift by transition.animateFloat(
+        initialValue = -200f,
+        targetValue = 600f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1100, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "shimmer_shift",
+    )
+    val base = palette.subtleFill
+    val highlight = if (palette.isDark) base.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.72f)
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(base, highlight, base),
+                    start = Offset(shift, 0f),
+                    end = Offset(shift + 220f, 120f),
+                )
+            ),
+    )
+}
+
 @Composable
 fun FileThumbnail(
     file: FileEntry,
@@ -104,36 +155,42 @@ fun FileThumbnail(
                 model = request,
                 imageLoader = imageLoader,
             )
-            if (painter.state is AsyncImagePainter.State.Success) {
-                Image(
-                    painter = painter,
-                    contentDescription = file.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-                if (file.category == FileCategory.VIDEOS) {
-                    Box(
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(Color(0xAA000000)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(12.dp),
-                        )
+            when (painter.state) {
+                is AsyncImagePainter.State.Success -> {
+                    Image(
+                        painter = painter,
+                        contentDescription = file.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (file.category == FileCategory.VIDEOS) {
+                        Box(
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(Color(0xAA000000)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
                     }
                 }
-            } else {
-                Icon(
-                    imageVector = categoryIcon(file.category),
-                    contentDescription = stringResource(R.string.cd_file_category_icon),
-                    tint = catColor,
-                    modifier = Modifier.size(size * 0.5f),
-                )
+                is AsyncImagePainter.State.Loading -> {
+                    ShimmerBox(modifier = Modifier.fillMaxSize(), cornerRadius = 11.dp)
+                }
+                else -> {
+                    Icon(
+                        imageVector = categoryIcon(file.category),
+                        contentDescription = stringResource(R.string.cd_file_category_icon),
+                        tint = catColor,
+                        modifier = Modifier.size(size * 0.5f),
+                    )
+                }
             }
         } else {
             Icon(
@@ -154,14 +211,20 @@ fun AppIconThumbnail(
 ) {
     val context = LocalContext.current
     val palette = LocalSenseiPalette.current
-    var bitmap by remember(packageName) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    var bitmap by remember(packageName) { mutableStateOf(AppIconCache.get(packageName)) }
 
     LaunchedEffect(packageName) {
-        bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                val d: Drawable = context.packageManager.getApplicationIcon(packageName)
-                d.toBitmap(width = 96, height = 96).asImageBitmap()
-            }.getOrNull()
+        if (bitmap == null) {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val d: Drawable = context.packageManager.getApplicationIcon(packageName)
+                    d.toBitmap(width = 96, height = 96).asImageBitmap()
+                }.getOrNull()
+            }
+            if (loaded != null) {
+                AppIconCache.put(packageName, loaded)
+                bitmap = loaded
+            }
         }
     }
 

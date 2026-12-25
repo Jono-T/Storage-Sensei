@@ -16,13 +16,19 @@ import com.example.data.FileSortOption
 import com.example.data.FolderNode
 import com.example.data.FolderSortOption
 import com.example.data.FormatUtils
+import com.example.data.GrowthSummary
 import com.example.data.InstalledAppInfo
 import com.example.data.JunkItem
 import com.example.data.JunkType
 import com.example.data.PrimaryStorageBreakdown
+import com.example.data.ReportFormat
+import com.example.data.ScanDelta
 import com.example.data.ScanProgress
 import com.example.data.ScannedSource
 import com.example.data.SenseiToolsAnalyzer
+import com.example.data.StorageHistoryEntry
+import com.example.data.StoragePersistence
+import com.example.data.StorageReportExporter
 import com.example.data.StorageScanResult
 import com.example.data.StorageScanner
 import com.example.data.StorageVolumeInfo
@@ -30,15 +36,23 @@ import com.example.data.TreemapColorMode
 import com.example.data.TreemapItem
 import com.example.shizuku.ShizukuManager
 import com.example.shizuku.ShizukuStatus
+import com.example.ui.screens.StorageContentRoute
+import com.example.ui.screens.StorageContentSort
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -65,15 +79,43 @@ sealed interface ScanState {
     data class Error(val message: String) : ScanState
 }
 
+data class FilteredFilesState(
+    val files: List<FileEntry> = emptyList(),
+    val totalBytes: Long = 0L,
+    val maxFileBytes: Long = 0L,
+    val isComputing: Boolean = false,
+)
+
+data class FoldersViewState(
+    val folders: List<FolderNode> = emptyList(),
+    val directFiles: List<FileEntry> = emptyList(),
+    val directFilesTotalBytes: Long = 0L,
+    val referenceSizeBytes: Long = 1L,
+    val isComputing: Boolean = false,
+)
+
 data class MainUiState(
     val activeTab: AppTab = AppTab.HOME,
     val activeTool: SenseiTool? = null,
+    val storageContentRoute: StorageContentRoute? = null,
+    val storageContentFolderStack: List<String> = emptyList(),
+    val storageContentSort: StorageContentSort = StorageContentSort.SIZE_DESC,
+    val storageContentShowHidden: Boolean = true,
     val isDarkTheme: Boolean = true,
     val isDynamicColor: Boolean = true,
     val shizukuStatus: ShizukuStatus = ShizukuStatus(),
     val hasUsageAccess: Boolean = false,
     val hasAllFilesAccess: Boolean = false,
     val primaryStorage: PrimaryStorageBreakdown? = null,
+    val isRefreshingPrimary: Boolean = false,
+    val shizukuBannerDismissed: Boolean = false,
+    val scanDelta: ScanDelta? = null,
+    val storageHistory: List<StorageHistoryEntry> = emptyList(),
+    val growthSummary7d: GrowthSummary? = null,
+    val growthSummary30d: GrowthSummary? = null,
+    val isQuickScanning: Boolean = false,
+    val quickScanCompletedOnce: Boolean = false,
+    val isExportingReport: Boolean = false,
 
     val volumes: List<StorageVolumeInfo> = emptyList(),
     val savedSources: List<ScannedSource> = emptyList(),
@@ -86,10 +128,13 @@ data class MainUiState(
     val corpseStatusMessage: String? = null,
     val isScanningCorpses: Boolean = false,
     val junkItems: List<JunkItem> = emptyList(),
+    val junkCapReason: String? = null,
     val isScanningJunk: Boolean = false,
     val appCaches: List<AppCacheItem> = emptyList(),
     val isScanningCaches: Boolean = false,
     val duplicateGroups: List<DuplicateGroup> = emptyList(),
+    val duplicateSkippedCount: Int = 0,
+    val duplicateSkippedShizukuCount: Int = 0,
     val isScanningDuplicates: Boolean = false,
     val duplicateProgressProcessed: Int = 0,
     val duplicateProgressTotal: Int = 0,
@@ -105,17 +150,23 @@ data class MainUiState(
     val fileSearchQuery: String = "",
     val fileCategoryFilter: FileCategory? = null,
     val fileSortOption: FileSortOption = FileSortOption.SIZE_DESC,
+    val fileMinSizeBytes: Long? = null,
+    val fileOlderThanDays: Int? = null,
+    val filteredFilesState: FilteredFilesState = FilteredFilesState(),
 
     // Folders tab state
     val folderStack: List<String> = emptyList(),
     val folderSearchQuery: String = "",
     val folderSortOption: FolderSortOption = FolderSortOption.SIZE_DESC,
     val showAllFoldersFlat: Boolean = false,
+    val foldersViewState: FoldersViewState = FoldersViewState(),
 
     // Types tab state
     val selectedCategoryDetail: FileCategory? = null,
     val highlightedChartCategory: FileCategory? = null,
     val categorySearchQuery: String = "",
+    val categorySortOption: FileSortOption = FileSortOption.SIZE_DESC,
+    val categoryFilesState: FilteredFilesState = FilteredFilesState(),
 
     // Inspector & dialogs
     val inspectedFile: FileEntry? = null,
@@ -133,6 +184,9 @@ data class MainUiState(
 
     val cacheTotalBytes: Long
         get() = appCaches.sumOf { it.cacheBytes }
+
+    val fileFilterLargeOnly: Boolean
+        get() = fileMinSizeBytes == 100L * 1024L * 1024L
 }
 
 class StorageViewModel(application: Application) : AndroidViewModel(application) {
@@ -152,9 +206,11 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
 
     private var scanJob: Job? = null
     private var duplicateJob: Job? = null
+    private var quickScanJob: Job? = null
 
     init {
         ShizukuManager.init(application)
+        setupOffMainFilterPipelines()
         viewModelScope.launch {
             ShizukuManager.status.collect { shizuku ->
                 val wasReady = _uiState.value.shizukuStatus.isReady
@@ -171,11 +227,243 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         refreshVolumes()
         val saved = StorageScanner.loadSavedSources(application)
         _uiState.update { it.copy(savedSources = saved) }
+        // Load persisted snapshot & growth history immediately for instant startup
+        viewModelScope.launch {
+            val restored = StoragePersistence.loadLastSnapshot(application)
+            val history = StoragePersistence.loadHistory(application)
+            _uiState.update { state ->
+                val updatedCached = if (restored != null && state.cachedResults[restored.source.treeUri] == null) {
+                    state.cachedResults + (restored.source.treeUri to restored)
+                } else {
+                    state.cachedResults
+                }
+                val activeUri = state.activeSourceUri ?: restored?.source?.treeUri
+                val activeRoot = activeUri?.let { updatedCached[it]?.rootFolderId }
+                state.copy(
+                    cachedResults = updatedCached,
+                    activeSourceUri = activeUri,
+                    treemapFolderStack = if (state.treemapFolderStack.isEmpty() && activeRoot != null) listOf(activeRoot) else state.treemapFolderStack,
+                    folderStack = if (state.folderStack.isEmpty() && activeRoot != null) listOf(activeRoot) else state.folderStack,
+                    storageHistory = history,
+                    growthSummary7d = StoragePersistence.computeGrowthSummary(history, 7),
+                    growthSummary30d = StoragePersistence.computeGrowthSummary(history, 30),
+                )
+            }
+        }
         refreshPrimaryStorage()
         loadInstalledApps()
         if (_uiState.value.hasAllFilesAccess) {
             scanWholePhone()
         }
+    }
+
+    @OptIn(FlowPreview::class)
+    private fun setupOffMainFilterPipelines() {
+        // 1. Files tab debounced filtering + sorting on Dispatchers.Default
+        viewModelScope.launch(Dispatchers.Default) {
+            _uiState
+                .map {
+                    FilesQueryKey(
+                        result = it.activeResult,
+                        searchQuery = it.fileSearchQuery,
+                        category = it.fileCategoryFilter,
+                        sortOption = it.fileSortOption,
+                        minSizeBytes = it.fileMinSizeBytes,
+                        olderThanDays = it.fileOlderThanDays,
+                    )
+                }
+                .distinctUntilChanged()
+                .debounce { key -> if (key.searchQuery.isNotEmpty()) 120L else 0L }
+                .collect { key ->
+                    val res = key.result
+                    if (res == null) {
+                        _uiState.update { it.copy(filteredFilesState = FilteredFilesState()) }
+                        return@collect
+                    }
+                    val computed = computeFilteredFiles(
+                        sourceFiles = res.files,
+                        searchQuery = key.searchQuery,
+                        category = key.category,
+                        sortOption = key.sortOption,
+                        minSizeBytes = key.minSizeBytes,
+                        olderThanDays = key.olderThanDays,
+                    )
+                    _uiState.update { it.copy(filteredFilesState = computed) }
+                }
+        }
+
+        // 2. Folders tab debounced filtering + sorting on Dispatchers.Default
+        viewModelScope.launch(Dispatchers.Default) {
+            _uiState
+                .map {
+                    FoldersQueryKey(
+                        result = it.activeResult,
+                        currentFolderId = it.folderStack.lastOrNull() ?: it.activeResult?.rootFolderId,
+                        searchQuery = it.folderSearchQuery,
+                        sortOption = it.folderSortOption,
+                        showAllFlat = it.showAllFoldersFlat,
+                    )
+                }
+                .distinctUntilChanged()
+                .debounce { key -> if (key.searchQuery.isNotEmpty()) 120L else 0L }
+                .collect { key ->
+                    val res = key.result
+                    if (res == null) {
+                        _uiState.update { it.copy(foldersViewState = FoldersViewState()) }
+                        return@collect
+                    }
+                    val computed = computeFoldersView(
+                        result = res,
+                        currentFolderId = key.currentFolderId ?: res.rootFolderId,
+                        searchQuery = key.searchQuery,
+                        sortOption = key.sortOption,
+                        showAllFlat = key.showAllFlat,
+                    )
+                    _uiState.update { it.copy(foldersViewState = computed) }
+                }
+        }
+
+        // 3. Types category detail debounced filtering + sorting on Dispatchers.Default
+        viewModelScope.launch(Dispatchers.Default) {
+            _uiState
+                .map {
+                    CategoryQueryKey(
+                        result = it.activeResult,
+                        category = it.selectedCategoryDetail,
+                        searchQuery = it.categorySearchQuery,
+                        sortOption = it.categorySortOption,
+                    )
+                }
+                .distinctUntilChanged()
+                .debounce { key -> if (key.searchQuery.isNotEmpty()) 120L else 0L }
+                .collect { key ->
+                    val res = key.result
+                    val cat = key.category
+                    if (res == null || cat == null) {
+                        _uiState.update { it.copy(categoryFilesState = FilteredFilesState()) }
+                        return@collect
+                    }
+                    val computed = computeFilteredFiles(
+                        sourceFiles = res.files,
+                        searchQuery = key.searchQuery,
+                        category = cat,
+                        sortOption = key.sortOption,
+                        minSizeBytes = null,
+                        olderThanDays = null,
+                    )
+                    _uiState.update { it.copy(categoryFilesState = computed) }
+                }
+        }
+    }
+
+    private data class FilesQueryKey(
+        val result: StorageScanResult?,
+        val searchQuery: String,
+        val category: FileCategory?,
+        val sortOption: FileSortOption,
+        val minSizeBytes: Long?,
+        val olderThanDays: Int?,
+    )
+
+    private data class FoldersQueryKey(
+        val result: StorageScanResult?,
+        val currentFolderId: String?,
+        val searchQuery: String,
+        val sortOption: FolderSortOption,
+        val showAllFlat: Boolean,
+    )
+
+    private data class CategoryQueryKey(
+        val result: StorageScanResult?,
+        val category: FileCategory?,
+        val searchQuery: String,
+        val sortOption: FileSortOption,
+    )
+
+    private fun computeFilteredFiles(
+        sourceFiles: List<FileEntry>,
+        searchQuery: String,
+        category: FileCategory?,
+        sortOption: FileSortOption,
+        minSizeBytes: Long?,
+        olderThanDays: Int?,
+    ): FilteredFilesState {
+        val q = searchQuery.trim().lowercase()
+        val olderCutoff = olderThanDays?.let {
+            System.currentTimeMillis() - it.toLong() * 24L * 60L * 60L * 1000L
+        }
+        val filtered = if (category == null && minSizeBytes == null && olderCutoff == null && q.isEmpty()) {
+            sourceFiles
+        } else {
+            sourceFiles.filter { file ->
+                (category == null || file.category == category) &&
+                    (minSizeBytes == null || file.sizeBytes >= minSizeBytes) &&
+                    (olderCutoff == null || (file.lastModified in 1L..olderCutoff)) &&
+                    (q.isEmpty() || file.name.lowercase().contains(q) || file.relativePath.lowercase().contains(q))
+            }
+        }
+        // sourceFiles is already sorted by SIZE_DESC — skip re-sorting for SIZE_DESC.
+        val sorted = when (sortOption) {
+            FileSortOption.SIZE_DESC -> filtered
+            FileSortOption.SIZE_ASC -> filtered.sortedBy { it.sizeBytes }
+            FileSortOption.NAME_ASC -> filtered.sortedBy { it.name.lowercase() }
+            FileSortOption.NAME_DESC -> filtered.sortedByDescending { it.name.lowercase() }
+            FileSortOption.MODIFIED_DESC -> filtered.sortedByDescending { it.lastModified }
+            FileSortOption.MODIFIED_ASC -> filtered.sortedBy { it.lastModified }
+            FileSortOption.TYPE -> filtered.sortedWith(compareBy({ it.category.ordinal }, { -it.sizeBytes }))
+        }
+        var total = 0L
+        var maxBytes = 0L
+        for (f in sorted) {
+            total += f.sizeBytes
+            if (f.sizeBytes > maxBytes) maxBytes = f.sizeBytes
+        }
+        return FilteredFilesState(files = sorted, totalBytes = total, maxFileBytes = maxBytes, isComputing = false)
+    }
+
+    private fun computeFoldersView(
+        result: StorageScanResult,
+        currentFolderId: String,
+        searchQuery: String,
+        sortOption: FolderSortOption,
+        showAllFlat: Boolean,
+    ): FoldersViewState {
+        val currentFolder = result.folders[currentFolderId] ?: result.folders[result.rootFolderId]
+        val q = searchQuery.trim().lowercase()
+        val base = if (showAllFlat || q.isNotEmpty()) {
+            result.folders.values.filter { it.id != result.rootFolderId }
+        } else {
+            currentFolder?.childFolderIds?.mapNotNull { result.folders[it] }.orEmpty()
+        }
+        val matching = if (q.isEmpty()) base else base.filter {
+            it.name.lowercase().contains(q) || it.relativePath.lowercase().contains(q)
+        }
+        val sortedFolders = when (sortOption) {
+            FolderSortOption.SIZE_DESC -> matching.sortedByDescending { it.totalBytes }
+            FolderSortOption.SIZE_ASC -> matching.sortedBy { it.totalBytes }
+            FolderSortOption.NAME_ASC -> matching.sortedBy { it.name.lowercase() }
+            FolderSortOption.FILES_DESC -> matching.sortedByDescending { it.recursiveFileCount }
+        }
+        val directFiles = if (showAllFlat || q.isNotEmpty() || currentFolder == null) {
+            emptyList()
+        } else {
+            currentFolder.childFileIds
+                .mapNotNull { result.filesById[it] }
+                .sortedByDescending { it.sizeBytes }
+        }
+        val directTotal = directFiles.sumOf { it.sizeBytes }
+        val referenceSize = if (showAllFlat || q.isNotEmpty()) {
+            result.totalBytes.coerceAtLeast(1L)
+        } else {
+            (currentFolder?.totalBytes ?: result.totalBytes).coerceAtLeast(1L)
+        }
+        return FoldersViewState(
+            folders = sortedFolders,
+            directFiles = directFiles,
+            directFilesTotalBytes = directTotal,
+            referenceSizeBytes = referenceSize,
+            isComputing = false,
+        )
     }
 
     override fun onCleared() {
@@ -207,10 +495,145 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
 
     fun refreshPrimaryStorage() {
         viewModelScope.launch {
-            val scannedUser = _uiState.value.activeResult?.totalBytes ?: 0L
-            val breakdown = SenseiToolsAnalyzer.computePrimaryStorageBreakdown(getApplication(), scannedUser)
-            _uiState.update { it.copy(primaryStorage = breakdown) }
+            _uiState.update { it.copy(isRefreshingPrimary = true) }
+            try {
+                val ctx = getApplication<Application>()
+                val scannedUser = _uiState.value.activeResult?.totalBytes ?: 0L
+                val breakdown = SenseiToolsAnalyzer.computePrimaryStorageBreakdown(ctx, scannedUser)
+                val updatedHistory = StoragePersistence.recordHistoryPoint(
+                    context = ctx,
+                    breakdown = breakdown,
+                    scanResult = _uiState.value.activeResult,
+                    apps = _uiState.value.installedApps,
+                )
+                _uiState.update {
+                    it.copy(
+                        primaryStorage = breakdown,
+                        storageHistory = updatedHistory,
+                        growthSummary7d = StoragePersistence.computeGrowthSummary(updatedHistory, 7),
+                        growthSummary30d = StoragePersistence.computeGrowthSummary(updatedHistory, 30),
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isRefreshingPrimary = false) }
+            }
         }
+    }
+
+    fun runQuickScan() {
+        if (_uiState.value.isQuickScanning) return
+        val ctx = getApplication<Application>()
+        val activeRes = _uiState.value.activeResult
+        val shizukuReady = _uiState.value.shizukuStatus.isReady
+        _uiState.update {
+            it.copy(
+                isQuickScanning = true,
+                isScanningCorpses = shizukuReady,
+                isScanningJunk = true,
+                isScanningCaches = true,
+                isScanningDuplicates = activeRes != null,
+                corpseStatusMessage = null,
+                junkCapReason = null,
+                duplicateSkippedCount = 0,
+                duplicateSkippedShizukuCount = 0,
+                duplicateProgressProcessed = 0,
+                duplicateProgressTotal = 0,
+            )
+        }
+        quickScanJob?.cancel()
+        quickScanJob = viewModelScope.launch {
+            try {
+                val corpseDeferred = async {
+                    if (!shizukuReady) return@async
+                    when (val outcome = SenseiToolsAnalyzer.scanCorpses(ctx, activeRes)) {
+                        is CorpseScanOutcome.Success -> _uiState.update {
+                            it.copy(corpses = outcome.items, corpseStatusMessage = null, isScanningCorpses = false)
+                        }
+                        is CorpseScanOutcome.Unavailable -> _uiState.update {
+                            it.copy(corpses = emptyList(), corpseStatusMessage = outcome.reason, isScanningCorpses = false)
+                        }
+                    }
+                }
+                val junkDeferred = async {
+                    val outcome = SenseiToolsAnalyzer.scanSystemJunk(activeRes)
+                    _uiState.update {
+                        it.copy(junkItems = outcome.items, junkCapReason = outcome.capReason, isScanningJunk = false)
+                    }
+                }
+                val cacheDeferred = async {
+                    val found = SenseiToolsAnalyzer.scanAppCaches(ctx)
+                    _uiState.update { it.copy(appCaches = found, isScanningCaches = false) }
+                }
+                val dupDeferred = async {
+                    if (activeRes == null) return@async
+                    val outcome = SenseiToolsAnalyzer.findDuplicates(ctx, activeRes) { processed, total ->
+                        _uiState.update {
+                            it.copy(duplicateProgressProcessed = processed, duplicateProgressTotal = total)
+                        }
+                    }
+                    _uiState.update {
+                        it.copy(
+                            duplicateGroups = outcome.groups,
+                            duplicateSkippedCount = outcome.skippedCount,
+                            duplicateSkippedShizukuCount = outcome.skippedShizukuCount,
+                            isScanningDuplicates = false,
+                            duplicateProgressProcessed = 0,
+                            duplicateProgressTotal = 0,
+                        )
+                    }
+                }
+                awaitAll(corpseDeferred, junkDeferred, cacheDeferred, dupDeferred)
+                _uiState.update { it.copy(isQuickScanning = false, quickScanCompletedOnce = true) }
+                val st = _uiState.value
+                val totalReclaim = st.junkTotalBytes + st.cacheTotalBytes + st.duplicateWastedBytes +
+                    st.corpses.sumOf { it.sizeBytes }
+                _messages.tryEmit("Quick scan complete · ${FormatUtils.formatBytes(totalReclaim)} reviewable")
+            } catch (_: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isQuickScanning = false,
+                        isScanningCorpses = false,
+                        isScanningJunk = false,
+                        isScanningCaches = false,
+                        isScanningDuplicates = false,
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportReport(format: ReportFormat, onShareIntent: (Intent) -> Unit) {
+        if (_uiState.value.isExportingReport) return
+        _uiState.update { it.copy(isExportingReport = true) }
+        viewModelScope.launch {
+            try {
+                val ctx = getApplication<Application>()
+                val st = _uiState.value
+                val result = StorageReportExporter.exportReport(
+                    context = ctx,
+                    format = format,
+                    primaryStorage = st.primaryStorage,
+                    scanResult = st.activeResult,
+                    duplicates = st.duplicateGroups,
+                )
+                result.onSuccess { uri ->
+                    val intent = StorageReportExporter.buildShareIntent(
+                        uri = uri,
+                        format = format,
+                        title = "Storage Sensei Report (${format.ext.uppercase()})",
+                    )
+                    onShareIntent(intent)
+                }.onFailure { err ->
+                    _messages.tryEmit("Report export failed: ${err.message ?: "Unknown error"}")
+                }
+            } finally {
+                _uiState.update { it.copy(isExportingReport = false) }
+            }
+        }
+    }
+
+    fun setShizukuBannerDismissed(dismissed: Boolean) {
+        _uiState.update { it.copy(shizukuBannerDismissed = dismissed) }
     }
 
     fun toggleTheme() {
@@ -226,11 +649,11 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectTab(tab: AppTab) {
-        _uiState.update { it.copy(activeTab = tab, activeTool = null) }
+        _uiState.update { it.copy(activeTab = tab, activeTool = null, storageContentRoute = null) }
     }
 
     fun openTool(tool: SenseiTool) {
-        _uiState.update { it.copy(activeTool = tool) }
+        _uiState.update { it.copy(activeTool = tool, storageContentRoute = null) }
         when (tool) {
             SenseiTool.CORPSE_FINDER -> if (_uiState.value.corpses.isEmpty() && !_uiState.value.isScanningCorpses) scanCorpses()
             SenseiTool.SYSTEM_CLEANER -> if (_uiState.value.junkItems.isEmpty() && !_uiState.value.isScanningJunk) scanSystemJunk()
@@ -244,6 +667,101 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         if (_uiState.value.activeTool == null) return false
         _uiState.update { it.copy(activeTool = null) }
         return true
+    }
+
+    // ---------- Storage Content Drill-Down ----------
+
+    fun openStorageContent(route: StorageContentRoute = StorageContentRoute.Root) {
+        val result = _uiState.value.activeResult
+        val stack = when {
+            route is StorageContentRoute.UserFiles && result != null -> {
+                val targetId = if (result.folders.containsKey(route.folderId)) route.folderId else result.rootFolderId
+                buildAncestorStack(result, targetId)
+            }
+            else -> emptyList()
+        }
+        val normalizedRoute = if (route is StorageContentRoute.UserFiles && result != null) {
+            StorageContentRoute.UserFiles(stack.lastOrNull() ?: result.rootFolderId)
+        } else {
+            route
+        }
+        _uiState.update {
+            it.copy(
+                activeTab = AppTab.HOME,
+                activeTool = null,
+                storageContentRoute = normalizedRoute,
+                storageContentFolderStack = stack,
+            )
+        }
+        if (normalizedRoute == StorageContentRoute.Apps && _uiState.value.installedApps.isEmpty() && !_uiState.value.isLoadingApps) {
+            loadInstalledApps()
+        }
+    }
+
+    fun navigateStorageContentFolder(folderId: String) {
+        val result = _uiState.value.activeResult ?: return
+        if (!result.folders.containsKey(folderId)) return
+        val stack = buildAncestorStack(result, folderId)
+        _uiState.update {
+            it.copy(
+                storageContentRoute = StorageContentRoute.UserFiles(folderId),
+                storageContentFolderStack = stack,
+            )
+        }
+    }
+
+    fun jumpStorageContentBreadcrumb(index: Int) {
+        val stack = _uiState.value.storageContentFolderStack
+        if (index !in stack.indices) return
+        val trimmed = stack.take(index + 1)
+        _uiState.update {
+            it.copy(
+                storageContentRoute = StorageContentRoute.UserFiles(trimmed.last()),
+                storageContentFolderStack = trimmed,
+            )
+        }
+    }
+
+    fun setStorageContentSort(sort: StorageContentSort) {
+        _uiState.update { it.copy(storageContentSort = sort) }
+    }
+
+    fun toggleStorageContentShowHidden() {
+        _uiState.update { it.copy(storageContentShowHidden = !it.storageContentShowHidden) }
+    }
+
+    fun navigateBackStorageContent(): Boolean {
+        val current = _uiState.value.storageContentRoute ?: return false
+        return when (current) {
+            is StorageContentRoute.UserFiles -> {
+                val stack = _uiState.value.storageContentFolderStack
+                if (stack.size > 1) {
+                    val parentStack = stack.dropLast(1)
+                    _uiState.update {
+                        it.copy(
+                            storageContentRoute = StorageContentRoute.UserFiles(parentStack.last()),
+                            storageContentFolderStack = parentStack,
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            storageContentRoute = StorageContentRoute.Root,
+                            storageContentFolderStack = emptyList(),
+                        )
+                    }
+                }
+                true
+            }
+            StorageContentRoute.Apps -> {
+                _uiState.update { it.copy(storageContentRoute = StorageContentRoute.Root) }
+                true
+            }
+            StorageContentRoute.Root -> {
+                _uiState.update { it.copy(storageContentRoute = null, storageContentFolderStack = emptyList()) }
+                true
+            }
+        }
     }
 
     // ---------- Tool Actions ----------
@@ -296,21 +814,24 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun syncRemovedIdsIntoActiveScan(
+    private suspend fun syncRemovedIdsIntoActiveScan(
         removedFileIds: Set<String>,
         removedFolderIds: Set<String>,
     ) {
         val activeUri = _uiState.value.activeSourceUri ?: return
         val activeResult = _uiState.value.cachedResults[activeUri] ?: return
-        val updatedResult = StorageScanner.removeItemsFromResult(
-            result = activeResult,
-            removedFileIds = removedFileIds,
-            removedFolderIds = removedFolderIds,
-        )
+        val updatedResult = withContext(Dispatchers.Default) {
+            StorageScanner.removeItemsFromResult(
+                result = activeResult,
+                removedFileIds = removedFileIds,
+                removedFolderIds = removedFolderIds,
+            )
+        }
         val updatedSources = _uiState.value.savedSources.map {
             if (it.treeUri == activeUri) updatedResult.source else it
         }
-        StorageScanner.saveSources(getApplication(), updatedSources)
+        val ctx = getApplication<Application>()
+        StorageScanner.saveSources(ctx, updatedSources)
         val updatedDupes = _uiState.value.duplicateGroups.mapNotNull { group ->
             val left = group.files.filterNot { it.id in removedFileIds }
             if (left.size >= 2) group.copy(files = left) else null
@@ -322,6 +843,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                 duplicateGroups = updatedDupes,
             )
         }
+        viewModelScope.launch { StoragePersistence.saveSnapshot(ctx, updatedResult) }
     }
 
     fun deleteCorpse(entry: CorpseEntry) {
@@ -373,10 +895,16 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
 
     fun scanSystemJunk() {
         if (_uiState.value.isScanningJunk) return
-        _uiState.update { it.copy(isScanningJunk = true) }
+        _uiState.update { it.copy(isScanningJunk = true, junkCapReason = null) }
         viewModelScope.launch {
-            val found = SenseiToolsAnalyzer.scanSystemJunk(_uiState.value.activeResult)
-            _uiState.update { it.copy(junkItems = found, isScanningJunk = false) }
+            val outcome = SenseiToolsAnalyzer.scanSystemJunk(_uiState.value.activeResult)
+            _uiState.update {
+                it.copy(
+                    junkItems = outcome.items,
+                    junkCapReason = outcome.capReason,
+                    isScanningJunk = false,
+                )
+            }
         }
     }
 
@@ -500,13 +1028,15 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update {
             it.copy(
                 isScanningDuplicates = true,
+                duplicateSkippedCount = 0,
+                duplicateSkippedShizukuCount = 0,
                 duplicateProgressProcessed = 0,
                 duplicateProgressTotal = 0,
             )
         }
         duplicateJob = viewModelScope.launch {
             try {
-                val groups = SenseiToolsAnalyzer.findDuplicates(
+                val outcome = SenseiToolsAnalyzer.findDuplicates(
                     context = getApplication(),
                     safResult = _uiState.value.activeResult,
                 ) { processed, total ->
@@ -519,7 +1049,9 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                 }
                 _uiState.update {
                     it.copy(
-                        duplicateGroups = groups,
+                        duplicateGroups = outcome.groups,
+                        duplicateSkippedCount = outcome.skippedCount,
+                        duplicateSkippedShizukuCount = outcome.skippedShizukuCount,
                         isScanningDuplicates = false,
                         duplicateProgressProcessed = 0,
                         duplicateProgressTotal = 0,
@@ -663,9 +1195,18 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 val keyUri = result.source.treeUri
+                val previousResult = _uiState.value.cachedResults[keyUri]
+                val delta = previousResult?.let { prev ->
+                    ScanDelta(
+                        previousScannedAtMillis = prev.scannedAtMillis,
+                        bytesDelta = result.totalBytes - prev.totalBytes,
+                        filesDelta = result.totalFiles - prev.totalFiles,
+                    )
+                }
                 val updatedSources = (_uiState.value.savedSources.filterNot { it.treeUri == keyUri } + result.source)
                     .sortedByDescending { it.lastScannedAt }
                 StorageScanner.saveSources(ctx, updatedSources)
+                viewModelScope.launch { StoragePersistence.saveSnapshot(ctx, result) }
 
                 refreshVolumes()
                 duplicateJob?.cancel()
@@ -674,14 +1215,20 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                         savedSources = updatedSources,
                         cachedResults = it.cachedResults + (keyUri to result),
                         activeSourceUri = keyUri,
+                        scanDelta = delta ?: it.scanDelta,
                         treemapFolderStack = listOf(result.rootFolderId),
                         folderStack = listOf(result.rootFolderId),
+                        storageContentFolderStack = if (it.storageContentRoute is StorageContentRoute.UserFiles) listOf(result.rootFolderId) else it.storageContentFolderStack,
+                        storageContentRoute = if (it.storageContentRoute is StorageContentRoute.UserFiles) StorageContentRoute.UserFiles(result.rootFolderId) else it.storageContentRoute,
                         selectedTreemapItemId = null,
                         selectedCategoryDetail = null,
                         scanState = ScanState.Idle,
                         corpses = emptyList(),
                         junkItems = emptyList(),
+                        junkCapReason = null,
                         duplicateGroups = emptyList(),
+                        duplicateSkippedCount = 0,
+                        duplicateSkippedShizukuCount = 0,
                         isScanningDuplicates = false,
                     )
                 }
@@ -706,12 +1253,17 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                     activeSourceUri = source.treeUri,
                     treemapFolderStack = listOf(cached.rootFolderId),
                     folderStack = listOf(cached.rootFolderId),
+                    storageContentFolderStack = if (it.storageContentRoute is StorageContentRoute.UserFiles) listOf(cached.rootFolderId) else it.storageContentFolderStack,
+                    storageContentRoute = if (it.storageContentRoute is StorageContentRoute.UserFiles) StorageContentRoute.UserFiles(cached.rootFolderId) else it.storageContentRoute,
                     selectedTreemapItemId = null,
                     selectedCategoryDetail = null,
                     scanState = ScanState.Idle,
                     corpses = if (sourceChanged) emptyList() else it.corpses,
                     junkItems = if (sourceChanged) emptyList() else it.junkItems,
+                    junkCapReason = if (sourceChanged) null else it.junkCapReason,
                     duplicateGroups = if (sourceChanged) emptyList() else it.duplicateGroups,
+                    duplicateSkippedCount = if (sourceChanged) 0 else it.duplicateSkippedCount,
+                    duplicateSkippedShizukuCount = if (sourceChanged) 0 else it.duplicateSkippedShizukuCount,
                     isScanningDuplicates = if (sourceChanged) false else it.isScanningDuplicates,
                 )
             }
@@ -754,6 +1306,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         }
         val remaining = _uiState.value.savedSources.filterNot { it.treeUri == source.treeUri }
         StorageScanner.saveSources(ctx, remaining)
+        viewModelScope.launch { StoragePersistence.deleteSnapshot(ctx, source.treeUri) }
         val newCached = _uiState.value.cachedResults.toMutableMap().apply { remove(source.treeUri) }
         val nextActiveUri = if (_uiState.value.activeSourceUri == source.treeUri) {
             newCached.keys.firstOrNull()
@@ -799,9 +1352,14 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 val uriStr = treeUri.toString()
+                val prev = _uiState.value.cachedResults[uriStr]
+                val delta = prev?.let {
+                    ScanDelta(it.scannedAtMillis, result.totalBytes - it.totalBytes, result.totalFiles - it.totalFiles)
+                }
                 val updatedSources = (_uiState.value.savedSources.filterNot { it.treeUri == uriStr } + result.source)
                     .sortedByDescending { it.lastScannedAt }
                 StorageScanner.saveSources(ctx, updatedSources)
+                viewModelScope.launch { StoragePersistence.saveSnapshot(ctx, result) }
 
                 refreshVolumes()
                 duplicateJob?.cancel()
@@ -810,6 +1368,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                         savedSources = updatedSources,
                         cachedResults = it.cachedResults + (uriStr to result),
                         activeSourceUri = uriStr,
+                        scanDelta = delta ?: it.scanDelta,
                         treemapFolderStack = listOf(result.rootFolderId),
                         folderStack = listOf(result.rootFolderId),
                         selectedTreemapItemId = null,
@@ -817,7 +1376,10 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                         scanState = ScanState.Idle,
                         corpses = emptyList(),
                         junkItems = emptyList(),
+                        junkCapReason = null,
                         duplicateGroups = emptyList(),
+                        duplicateSkippedCount = 0,
+                        duplicateSkippedShizukuCount = 0,
                         isScanningDuplicates = false,
                     )
                 }
@@ -897,6 +1459,29 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(fileSortOption = sortOption) }
     }
 
+    fun setFileMinSizeFilter(minBytes: Long?) {
+        _uiState.update {
+            it.copy(fileMinSizeBytes = if (it.fileMinSizeBytes == minBytes) null else minBytes)
+        }
+    }
+
+    fun setFileOlderFilter(days: Int?) {
+        _uiState.update {
+            it.copy(fileOlderThanDays = if (it.fileOlderThanDays == days) null else days)
+        }
+    }
+
+    fun clearFileFilters() {
+        _uiState.update {
+            it.copy(
+                fileSearchQuery = "",
+                fileCategoryFilter = null,
+                fileMinSizeBytes = null,
+                fileOlderThanDays = null,
+            )
+        }
+    }
+
     // Folders tab interactions
     fun drillIntoExplorerFolder(folderId: String) {
         val result = _uiState.value.activeResult ?: return
@@ -951,6 +1536,20 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun openFolderInMap(folderId: String) {
+        val result = _uiState.value.activeResult ?: return
+        if (!result.folders.containsKey(folderId)) return
+        val stack = buildAncestorStack(result, folderId)
+        _uiState.update {
+            it.copy(
+                activeTool = null,
+                activeTab = AppTab.MAP,
+                treemapFolderStack = stack,
+                selectedTreemapItemId = null,
+            )
+        }
+    }
+
     // Types tab interactions
     fun openCategoryDetail(category: FileCategory) {
         _uiState.update {
@@ -976,6 +1575,10 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
 
     fun updateCategorySearch(query: String) {
         _uiState.update { it.copy(categorySearchQuery = query) }
+    }
+
+    fun selectCategorySort(sortOption: FileSortOption) {
+        _uiState.update { it.copy(categorySortOption = sortOption) }
     }
 
     fun jumpToInsight(category: FileCategory?) {
@@ -1020,13 +1623,17 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
 
         _uiState.update { it.copy(isDeleting = true) }
         viewModelScope.launch {
-            val deleted = StorageScanner.deleteFile(getApplication(), file)
+            val ctx = getApplication<Application>()
+            val deleted = StorageScanner.deleteFile(ctx, file)
             if (deleted) {
-                val updatedResult = StorageScanner.removeFileFromResult(activeResult, file)
+                val updatedResult = withContext(Dispatchers.Default) {
+                    StorageScanner.removeFileFromResult(activeResult, file)
+                }
                 val updatedSources = _uiState.value.savedSources.map {
                     if (it.treeUri == activeUri) updatedResult.source else it
                 }
-                StorageScanner.saveSources(getApplication(), updatedSources)
+                StorageScanner.saveSources(ctx, updatedSources)
+                viewModelScope.launch { StoragePersistence.saveSnapshot(ctx, updatedResult) }
                 val updatedDupes = _uiState.value.duplicateGroups.mapNotNull { group ->
                     val left = group.files.filterNot { it.id == file.id }
                     if (left.size >= 2) group.copy(files = left) else null
@@ -1048,6 +1655,100 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 _uiState.update { it.copy(isDeleting = false, pendingDeleteFile = null) }
                 _messages.tryEmit("Could not delete ${file.name}. It may be read-only.")
+            }
+        }
+    }
+
+    fun deleteFilesBatch(files: List<FileEntry>) {
+        deleteItemsBatch(files, emptyList())
+    }
+
+    fun deleteItemsBatch(files: List<FileEntry>, folders: List<FolderNode>) {
+        val deletableFiles = files.filter { it.canDelete }
+        if (deletableFiles.isEmpty() && folders.isEmpty()) {
+            _messages.tryEmit("No deletable items selected.")
+            return
+        }
+        val activeUri = _uiState.value.activeSourceUri
+        val activeResult = activeUri?.let { _uiState.value.cachedResults[it] }
+        _uiState.update { it.copy(isDeleting = true) }
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val removedFileIds = mutableSetOf<String>()
+            val removedFolderIds = mutableSetOf<String>()
+            var reclaimedBytes = 0L
+
+            for (file in deletableFiles) {
+                if (StorageScanner.deleteFile(ctx, file)) {
+                    removedFileIds.add(file.id)
+                    reclaimedBytes += file.sizeBytes
+                }
+            }
+            for (folder in folders) {
+                val parsed = Uri.parse(folder.uriString)
+                val ok = deleteStorageTarget(
+                    isShizukuPath = activeUri?.startsWith("shizuku://") == true,
+                    path = folder.id,
+                    safUriString = if (parsed.scheme == "shizuku") null else folder.uriString,
+                    isEmptyFolderOnly = false,
+                )
+                if (ok) {
+                    removedFolderIds.add(folder.id)
+                    reclaimedBytes += folder.totalBytes
+                }
+            }
+
+            if (removedFileIds.isNotEmpty() || removedFolderIds.isNotEmpty()) {
+                if (activeUri != null && activeResult != null) {
+                    val updatedResult = withContext(Dispatchers.Default) {
+                        StorageScanner.removeItemsFromResult(
+                            result = activeResult,
+                            removedFileIds = removedFileIds,
+                            removedFolderIds = removedFolderIds,
+                        )
+                    }
+                    val updatedSources = _uiState.value.savedSources.map {
+                        if (it.treeUri == activeUri) updatedResult.source else it
+                    }
+                    StorageScanner.saveSources(ctx, updatedSources)
+                    viewModelScope.launch { StoragePersistence.saveSnapshot(ctx, updatedResult) }
+                    _uiState.update { state ->
+                        val updatedDupes = state.duplicateGroups.mapNotNull { group ->
+                            val left = group.files.filterNot { it.id in removedFileIds }
+                            if (left.size >= 2) group.copy(files = left) else null
+                        }
+                        state.copy(
+                            isDeleting = false,
+                            inspectedFile = if (state.inspectedFile?.id in removedFileIds) null else state.inspectedFile,
+                            selectedTreemapItemId = if (state.selectedTreemapItemId in removedFileIds || state.selectedTreemapItemId in removedFolderIds) null else state.selectedTreemapItemId,
+                            cachedResults = state.cachedResults + (activeUri to updatedResult),
+                            savedSources = updatedSources,
+                            duplicateGroups = updatedDupes,
+                        )
+                    }
+                } else {
+                    _uiState.update { state ->
+                        val updatedDupes = state.duplicateGroups.mapNotNull { group ->
+                            val left = group.files.filterNot { it.id in removedFileIds }
+                            if (left.size >= 2) group.copy(files = left) else null
+                        }
+                        state.copy(isDeleting = false, duplicateGroups = updatedDupes)
+                    }
+                }
+                refreshVolumes()
+                refreshPrimaryStorage()
+                val totalSelected = deletableFiles.size + folders.size
+                val removedTotal = removedFileIds.size + removedFolderIds.size
+                val failedCount = totalSelected - removedTotal
+                val summary = if (failedCount > 0) {
+                    "Deleted $removedTotal item(s) (${FormatUtils.formatBytes(reclaimedBytes)}). $failedCount could not be removed."
+                } else {
+                    "Deleted $removedTotal item(s) (${FormatUtils.formatBytes(reclaimedBytes)})."
+                }
+                _messages.tryEmit(summary)
+            } else {
+                _uiState.update { it.copy(isDeleting = false) }
+                _messages.tryEmit("Could not delete the selected item(s).")
             }
         }
     }

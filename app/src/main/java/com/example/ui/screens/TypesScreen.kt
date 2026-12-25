@@ -19,19 +19,27 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,8 +49,11 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,19 +62,27 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.CategorySummary
 import com.example.data.FileCategory
 import com.example.data.FileEntry
+import com.example.data.FileSortOption
 import com.example.data.FormatUtils
 import com.example.data.StorageScanResult
+import com.example.ui.FilteredFilesState
 import com.example.ui.components.EmptyFilterState
 import com.example.ui.components.FileRowItem
 import com.example.ui.components.categoryIcon
@@ -73,27 +92,36 @@ import com.example.ui.theme.MonoDataMedium
 import com.example.ui.theme.MonoDataSmall
 import kotlin.math.PI
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @Composable
 fun TypesScreen(
     result: StorageScanResult,
+    categoryFilesState: FilteredFilesState,
     selectedCategoryDetail: FileCategory?,
     highlightedCategory: FileCategory?,
     categorySearchQuery: String,
+    categorySortOption: FileSortOption,
     onHighlightCategory: (FileCategory?) -> Unit,
     onOpenCategoryDetail: (FileCategory) -> Unit,
     onCloseCategoryDetail: () -> Boolean,
     onCategorySearchChange: (String) -> Unit,
+    onSelectCategorySort: (FileSortOption) -> Unit,
     onInspectFile: (FileEntry) -> Unit,
     modifier: Modifier = Modifier,
+    listState: LazyListState = rememberLazyListState(),
 ) {
     if (selectedCategoryDetail != null) {
         CategoryDetailScreen(
-            result = result,
+            categoryFilesState = categoryFilesState,
             category = selectedCategoryDetail,
             searchQuery = categorySearchQuery,
+            sortOption = categorySortOption,
             onSearchChange = onCategorySearchChange,
+            onSelectSort = onSelectCategorySort,
             onBack = { onCloseCategoryDetail() },
             onInspectFile = onInspectFile,
             modifier = modifier,
@@ -107,6 +135,7 @@ fun TypesScreen(
     }
 
     LazyColumn(
+        state = listState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -137,15 +166,19 @@ fun TypesScreen(
                             ?: stringResource(R.string.label_scanned_total),
                         centerSize = FormatUtils.formatBytes(activeSummary?.totalBytes ?: result.totalBytes),
                         centerSubtitle = if (activeSummary != null) {
-                            "${activeSummary.fileCount} files · ${FormatUtils.formatPercent(activeSummary.shareFraction)}"
+                            stringResource(
+                                R.string.types_files_share_fmt,
+                                activeSummary.fileCount,
+                                FormatUtils.formatPercent(activeSummary.shareFraction),
+                            )
                         } else {
-                            "${result.totalFiles} files"
+                            stringResource(R.string.types_files_count_fmt, result.totalFiles)
                         },
                         modifier = Modifier.size(216.dp),
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "Tap a slice to highlight · Tap a category card to view files",
+                        text = stringResource(R.string.types_hint),
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.textTertiary,
                     )
@@ -169,10 +202,12 @@ fun TypesScreen(
 
 @Composable
 private fun CategoryDetailScreen(
-    result: StorageScanResult,
+    categoryFilesState: FilteredFilesState,
     category: FileCategory,
     searchQuery: String,
+    sortOption: FileSortOption,
     onSearchChange: (String) -> Unit,
+    onSelectSort: (FileSortOption) -> Unit,
     onBack: () -> Unit,
     onInspectFile: (FileEntry) -> Unit,
     modifier: Modifier = Modifier,
@@ -181,16 +216,11 @@ private fun CategoryDetailScreen(
 
     val palette = LocalSenseiPalette.current
     val catColor = palette.colorFor(category)
+    var sortMenuExpanded by remember { mutableStateOf(false) }
 
-    val files = remember(result.files, category, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        result.files.filter {
-            it.category == category &&
-                (q.isEmpty() || it.name.lowercase().contains(q) || it.relativePath.lowercase().contains(q))
-        }.sortedByDescending { it.sizeBytes }
-    }
-    val totalCatBytes = remember(files) { files.sumOf { it.sizeBytes } }
-    val maxBytes = files.firstOrNull()?.sizeBytes ?: 0L
+    val files = categoryFilesState.files
+    val totalCatBytes = categoryFilesState.totalBytes
+    val maxBytes = categoryFilesState.maxFileBytes
 
     Column(modifier = modifier.fillMaxSize()) {
         Row(
@@ -229,38 +259,99 @@ private fun CategoryDetailScreen(
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Text(
-                    text = "${files.size} files · ${FormatUtils.formatBytes(totalCatBytes)}",
+                    text = stringResource(
+                        R.string.types_files_share_fmt,
+                        files.size,
+                        FormatUtils.formatBytes(totalCatBytes),
+                    ),
                     style = MonoDataSmall,
                     color = catColor,
                 )
             }
         }
 
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = onSearchChange,
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp)
-                .testTag("category_search_input"),
-            placeholder = { Text(stringResource(R.string.search_files_hint)) },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-            trailingIcon = {
-                if (searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { onSearchChange("") }) {
-                        Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_clear_search), modifier = Modifier.size(18.dp))
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = onSearchChange,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("category_search_input"),
+                placeholder = { Text(stringResource(R.string.search_files_hint)) },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { onSearchChange("") }) {
+                            Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.action_clear_search), modifier = Modifier.size(18.dp))
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                    focusedBorderColor = catColor,
+                    unfocusedBorderColor = palette.hairline,
+                ),
+            )
+
+            Box {
+                Surface(
+                    modifier = Modifier
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .testTag("category_sort_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, palette.hairline),
+                    onClick = { sortMenuExpanded = true },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Sort,
+                            contentDescription = stringResource(R.string.action_sort),
+                            tint = catColor,
+                            modifier = Modifier.size(20.dp),
+                        )
                     }
                 }
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(14.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = MaterialTheme.colorScheme.surface,
-                unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                focusedBorderColor = catColor,
-                unfocusedBorderColor = palette.hairline,
-            ),
-        )
+                DropdownMenu(
+                    expanded = sortMenuExpanded,
+                    onDismissRequest = { sortMenuExpanded = false },
+                ) {
+                    FileSortOption.entries.forEach { option ->
+                        DropdownMenuItem(
+                            text = { Text(stringResource(option.labelRes)) },
+                            leadingIcon = {
+                                if (option == sortOption) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = catColor,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            },
+                            onClick = {
+                                onSelectSort(option)
+                                sortMenuExpanded = false
+                            },
+                            modifier = Modifier.testTag("sort_category_${option.name.lowercase()}"),
+                        )
+                    }
+                }
+            }
+        }
 
         HorizontalDivider(color = palette.hairline.copy(alpha = 0.7f))
 
@@ -269,6 +360,8 @@ private fun CategoryDetailScreen(
                 icon = Icons.Rounded.SearchOff,
                 title = stringResource(R.string.no_results_title),
                 subtitle = stringResource(R.string.no_results_subtitle),
+                actionLabel = if (searchQuery.isNotBlank()) stringResource(R.string.action_clear_search) else null,
+                onAction = if (searchQuery.isNotBlank()) ({ onSearchChange("") }) else null,
             )
         } else {
             LazyColumn(
@@ -343,9 +436,9 @@ private fun CategoryBreakdownCard(
                     )
                     Text(
                         text = if (enabled) {
-                            "${summary.fileCount} files · ${stringResource(R.string.label_avg_size)} ${FormatUtils.formatBytes(summary.averageBytes)}"
+                            "${stringResource(R.string.types_files_count_fmt, summary.fileCount)} · ${stringResource(R.string.label_avg_size)} ${FormatUtils.formatBytes(summary.averageBytes)}"
                         } else {
-                            "0 files"
+                            stringResource(R.string.types_zero_files)
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -430,9 +523,15 @@ private fun StorageDonutChart(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalSenseiPalette.current
+    val context = LocalContext.current
+    val density = LocalDensity.current
     val chartCd = stringResource(R.string.cd_donut_chart)
+    var chartStarted by remember(totalBytes, summaries.size) { mutableStateOf(false) }
+    LaunchedEffect(totalBytes, summaries.size) {
+        chartStarted = true
+    }
     val progress by animateFloatAsState(
-        targetValue = 1f,
+        targetValue = if (chartStarted) 1f else 0f,
         animationSpec = spring(stiffness = Spring.StiffnessLow),
         label = "donut_sweep",
     )
@@ -441,7 +540,13 @@ private fun StorageDonutChart(
         var angle = -90f
         summaries.map { summary ->
             val sweep = if (totalBytes > 0L) (summary.totalBytes.toFloat() / totalBytes.toFloat()) * 360f else 0f
-            val slice = DonutSlice(summary.category, angle, sweep)
+            val slice = DonutSlice(
+                category = summary.category,
+                startAngle = angle,
+                sweepAngle = sweep,
+                totalBytes = summary.totalBytes,
+                shareFraction = summary.shareFraction,
+            )
             angle += sweep
             slice
         }
@@ -490,24 +595,54 @@ private fun StorageDonutChart(
                 style = Stroke(width = baseStroke),
             )
 
-            slices.forEach { slice ->
-                val isSelected = slice.category == highlightedCategory
-                val gap = if (slices.size > 1) 2.2f else 0f
-                val drawSweep = ((slice.sweepAngle - gap) * progress).coerceAtLeast(1f)
-                val catColor = palette.colorFor(slice.category)
-                drawArc(
-                    color = if (highlightedCategory == null || isSelected) catColor else catColor.copy(alpha = 0.35f),
-                    startAngle = slice.startAngle + gap / 2f,
-                    sweepAngle = drawSweep,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = Stroke(
-                        width = if (isSelected) activeStroke else baseStroke,
-                        cap = StrokeCap.Butt,
-                    ),
-                )
+            if (progress > 0.005f) {
+                slices.forEach { slice ->
+                    val isSelected = slice.category == highlightedCategory
+                    val gap = if (slices.size > 1) 2.2f else 0f
+                    val drawSweep = ((slice.sweepAngle - gap) * progress).coerceAtLeast(1f)
+                    val catColor = palette.colorFor(slice.category)
+                    drawArc(
+                        color = if (highlightedCategory == null || isSelected) catColor else catColor.copy(alpha = 0.35f),
+                        startAngle = slice.startAngle + gap / 2f,
+                        sweepAngle = drawSweep,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(
+                            width = if (isSelected) activeStroke else baseStroke,
+                            cap = StrokeCap.Butt,
+                        ),
+                    )
+                }
             }
+        }
+
+        // Non-blocking TalkBack slice nodes positioned around the ring
+        val ringRadiusPx = with(density) { 89.dp.toPx() }
+        slices.forEach { slice ->
+            val midAngleRad = ((slice.startAngle + slice.sweepAngle / 2f) * PI / 180.0)
+            val dx = (cos(midAngleRad) * ringRadiusPx).roundToInt()
+            val dy = (sin(midAngleRad) * ringRadiusPx).roundToInt()
+            val catLabel = context.getString(slice.category.labelRes)
+            val a11yDesc = context.getString(
+                R.string.donut_slice_a11y,
+                catLabel,
+                FormatUtils.formatBytes(slice.totalBytes),
+                FormatUtils.formatPercent(slice.shareFraction),
+            )
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(dx, dy) }
+                    .size(28.dp)
+                    .semantics {
+                        contentDescription = a11yDesc
+                        role = Role.Button
+                        onClick(label = catLabel) {
+                            onSelectCategory(slice.category)
+                            true
+                        }
+                    },
+            )
         }
 
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -538,4 +673,6 @@ private data class DonutSlice(
     val category: FileCategory,
     val startAngle: Float,
     val sweepAngle: Float,
+    val totalBytes: Long,
+    val shareFraction: Float,
 )

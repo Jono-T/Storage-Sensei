@@ -1,22 +1,39 @@
 package com.example.shizuku
 
+import android.os.Build
 import android.os.Process
 import java.io.BufferedReader
 import java.io.File
+import java.io.IOException
 import java.io.InputStreamReader
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.system.exitProcess
 
 /**
  * Runs inside Shizuku's privileged shell (UID 2000) or root (UID 0) process.
- * Uses native File traversal + chunked AIDL pagination so it works identically on every Android
- * version (no GNU/toybox `find -printf` bugs) and never hits Binder TransactionTooLargeException.
+ *
+ * Security hardening:
+ * - Zero `sh -c` arbitrary command execution: only narrowly scoped typed AIDL operations.
+ * - Subprocess calls pass explicit argv arrays with strict validation, bounded stderr capture,
+ *   process timeouts, and explicit truncation markers.
+ * - All delete/read targets are canonicalized before guardrail validation to block `//`, `/./`,
+ *   `/../`, and symlink escapes.
+ * - All line-based Binder responses escape `\`, `\t`, `\n`, and `\r` via [ShizukuWireCodec].
  */
 class ShizukuShellService : com.example.IShellService.Stub() {
 
     companion object {
+        private const val MAX_CHUNK_CHARS = 180_000
+        private const val MAX_LIST_CHARS = 250_000
+        private const val MAX_EXEC_STDOUT_CHARS = 300_000
+        private const val MAX_EXEC_STDERR_CHARS = 8_192
+
         private val protectedExactPaths = setOf(
             "", "/", "/system", "/data", "/data/data", "/data/user", "/data/user/0",
             "/storage", "/storage/emulated", "/storage/emulated/0", "/sdcard",
@@ -27,13 +44,121 @@ class ShizukuShellService : com.example.IShellService.Stub() {
             "/sdcard/Android/media",
         )
 
-        internal fun isAllowedDeleteTarget(rawPath: String): Boolean {
-            val normalized = rawPath.trim().trimEnd('/')
-            if (normalized in protectedExactPaths) return false
-            if (normalized.contains("/../") || normalized.endsWith("/..")) return false
-            return normalized.startsWith("/storage/") || normalized.startsWith("/sdcard/")
+        private val primaryStorageRoots = listOf(
+            "/storage/emulated/0",
+            "/sdcard",
+            "/storage/self/primary",
+        )
+
+        internal fun defaultCanonicalResolver(path: String): String? {
+            return try {
+                File(path).canonicalPath
+            } catch (_: IOException) {
+                null
+            } catch (_: SecurityException) {
+                null
+            }
+        }
+
+        private val MULTI_SLASH_REGEX = Regex("/+")
+
+        private fun normalizeSlashes(raw: String): String {
+            return raw.trim()
+                .replace(MULTI_SLASH_REGEX, "/")
+                .trimEnd('/')
+        }
+
+        private data class EntryStat(
+            val isDirectory: Boolean,
+            val isRegularFile: Boolean,
+            val isSymlink: Boolean,
+            val sizeBytes: Long,
+            val lastModifiedMillis: Long,
+        )
+
+        private fun readEntryStat(file: File): EntryStat? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                return try {
+                    val attrs = Files.readAttributes(
+                        file.toPath(),
+                        BasicFileAttributes::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    )
+                    EntryStat(
+                        isDirectory = attrs.isDirectory,
+                        isRegularFile = attrs.isRegularFile,
+                        isSymlink = attrs.isSymbolicLink,
+                        sizeBytes = attrs.size().coerceAtLeast(0L),
+                        lastModifiedMillis = attrs.lastModifiedTime().toMillis(),
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            return try {
+                val isDir = file.isDirectory
+                val isFile = !isDir && file.isFile
+                EntryStat(
+                    isDirectory = isDir,
+                    isRegularFile = isFile,
+                    isSymlink = false,
+                    sizeBytes = if (isFile) file.length().coerceAtLeast(0L) else 0L,
+                    lastModifiedMillis = if (isFile) file.lastModified() else 0L,
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        /**
+         * Validates that [rawPath] resolves canonically inside user storage (`/storage/` or `/sdcard/`)
+         * and is NOT a protected root or Android container directory. Fails closed on errors.
+         */
+        internal fun isAllowedDeleteTarget(
+            rawPath: String,
+            canonicalResolver: (String) -> String? = ::defaultCanonicalResolver,
+        ): Boolean {
+            if (rawPath.isBlank() ||
+                '\u0000' in rawPath ||
+                '\n' in rawPath ||
+                '\r' in rawPath ||
+                '\t' in rawPath
+            ) {
+                return false
+            }
+            val normalizedInput = normalizeSlashes(rawPath)
+            if (normalizedInput.isEmpty() || normalizedInput in protectedExactPaths) return false
+            if (!normalizedInput.startsWith("/storage/") && !normalizedInput.startsWith("/sdcard/")) return false
+
+            val resolved = canonicalResolver(normalizedInput) ?: return false
+            if (resolved.isBlank()) return false
+            val canonical = normalizeSlashes(resolved)
+            if (canonical.isEmpty() || canonical in protectedExactPaths) return false
+            return canonical.startsWith("/storage/") || canonical.startsWith("/sdcard/")
+        }
+
+        internal fun isAllowedReadPath(
+            rawPath: String,
+            canonicalResolver: (String) -> String? = ::defaultCanonicalResolver,
+        ): Boolean {
+            if (rawPath.isBlank() || '\u0000' in rawPath) return false
+            val normalizedInput = normalizeSlashes(rawPath)
+            val resolved = canonicalResolver(normalizedInput) ?: return false
+            val canonical = normalizeSlashes(resolved)
+            if (canonical == "/storage/emulated/0" || canonical == "/sdcard" || canonical == "/storage/self/primary") {
+                return true
+            }
+            return canonical.startsWith("/storage/") || canonical.startsWith("/sdcard/")
         }
     }
+
+    private data class ExecResult(
+        val exitCode: Int,
+        val stdout: String,
+        val stderr: String,
+        val truncated: Boolean,
+        val timedOut: Boolean,
+    )
 
     private val scanIdGen = AtomicInteger(1)
     private val activeScans = ConcurrentHashMap<Int, ScanCursor>()
@@ -44,12 +169,18 @@ class ShizukuShellService : com.example.IShellService.Stub() {
     ) {
         val dirStack = ArrayDeque<Pair<File, Int>>()
         val visitedCanonical = HashSet<String>(1024)
-        var pendingFiles: Iterator<File> = emptyList<File>().iterator()
+        var pendingFiles: Iterator<EntryPayload> = emptyList<EntryPayload>().iterator()
 
         init {
             dirStack.addLast(rootDir to 0)
         }
     }
+
+    private data class EntryPayload(
+        val absolutePath: String,
+        val sizeBytes: Long,
+        val lastModifiedMillis: Long,
+    )
 
     override fun destroy() {
         activeScans.clear()
@@ -58,10 +189,294 @@ class ShizukuShellService : com.example.IShellService.Stub() {
 
     override fun getUid(): Int = Process.myUid()
 
+    private fun resolveReadablePrimaryRoot(): File? {
+        for (candidate in primaryStorageRoots) {
+            val dir = File(candidate)
+            val readable = try {
+                dir.exists() && dir.isDirectory && dir.listFiles() != null
+            } catch (_: Exception) {
+                false
+            }
+            if (readable) return dir
+        }
+        return null
+    }
+
+    private fun runArgv(
+        argv: Array<String>,
+        timeoutSeconds: Long,
+        maxStdoutChars: Int = MAX_EXEC_STDOUT_CHARS,
+    ): ExecResult {
+        return try {
+            val process = ProcessBuilder(*argv).start()
+            val stderrBuf = StringBuilder()
+            val errThread = Thread {
+                runCatching {
+                    BufferedReader(InputStreamReader(process.errorStream)).use { reader ->
+                        val chunk = CharArray(1024)
+                        while (stderrBuf.length < MAX_EXEC_STDERR_CHARS) {
+                            val read = reader.read(chunk, 0, minOf(chunk.size, MAX_EXEC_STDERR_CHARS - stderrBuf.length))
+                            if (read <= 0) break
+                            stderrBuf.append(chunk, 0, read)
+                        }
+                        // Drain remaining bytes so the subprocess cannot block on a full pipe
+                        while (reader.read(chunk) > 0) {
+                            // discard beyond stderr cap
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
+            var truncated = false
+            val stdout = BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                val sb = StringBuilder()
+                val buf = CharArray(8192)
+                while (sb.length < maxStdoutChars) {
+                    val read = reader.read(buf, 0, minOf(buf.size, maxStdoutChars - sb.length))
+                    if (read <= 0) break
+                    sb.append(buf, 0, read)
+                }
+                if (sb.length >= maxStdoutChars) {
+                    val extra = CharArray(1)
+                    if (reader.read(extra) > 0) {
+                        truncated = true
+                        val drain = CharArray(8192)
+                        while (reader.read(drain) > 0) {
+                            // drain remaining stdout so waitFor exits promptly
+                        }
+                    }
+                }
+                sb.toString()
+            }
+
+            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                runCatching { errThread.join(300) }
+                return ExecResult(
+                    exitCode = -1,
+                    stdout = "",
+                    stderr = "Timed out after ${timeoutSeconds}s",
+                    truncated = false,
+                    timedOut = true,
+                )
+            }
+            runCatching { errThread.join(500) }
+            ExecResult(
+                exitCode = process.exitValue(),
+                stdout = stdout,
+                stderr = stderrBuf.toString().trim(),
+                truncated = truncated,
+                timedOut = false,
+            )
+        } catch (e: Exception) {
+            ExecResult(
+                exitCode = -1,
+                stdout = "",
+                stderr = e.message ?: e.javaClass.simpleName,
+                truncated = false,
+                timedOut = false,
+            )
+        }
+    }
+
+    override fun listPackages(): String {
+        val result = runArgv(arrayOf("pm", "list", "packages"), timeoutSeconds = 15L)
+        if (result.timedOut) return "${ShizukuWireCodec.ERROR_PREFIX}timeout"
+        if (result.exitCode != 0) {
+            val detail = result.stderr.ifBlank { "exit ${result.exitCode}" }
+            return "${ShizukuWireCodec.ERROR_PREFIX}$detail"
+        }
+        return if (result.truncated) {
+            "${result.stdout}\n${ShizukuWireCodec.TRUNCATED_MARKER}"
+        } else {
+            result.stdout
+        }
+    }
+
+    override fun getDiskStats(): String {
+        val result = runArgv(arrayOf("dumpsys", "diskstats"), timeoutSeconds = 20L)
+        if (result.timedOut) return "${ShizukuWireCodec.ERROR_PREFIX}timeout"
+        if (result.exitCode != 0) {
+            val detail = result.stderr.ifBlank { "exit ${result.exitCode}" }
+            return "${ShizukuWireCodec.ERROR_PREFIX}$detail"
+        }
+        return if (result.truncated) {
+            "${result.stdout}\n${ShizukuWireCodec.TRUNCATED_MARKER}"
+        } else {
+            result.stdout
+        }
+    }
+
+    override fun trimCaches(targetBytes: Long): Boolean {
+        val safeTarget = targetBytes.coerceIn(1L, 1_000_000_000_000L)
+        val result = runArgv(arrayOf("pm", "trim-caches", safeTarget.toString()), timeoutSeconds = 30L)
+        return !result.timedOut && result.exitCode == 0
+    }
+
+    override fun forceStopPackage(packageName: String): Boolean {
+        if (!ShizukuWireCodec.isValidPackageName(packageName)) return false
+        val result = runArgv(arrayOf("am", "force-stop", packageName), timeoutSeconds = 10L)
+        return !result.timedOut && result.exitCode == 0
+    }
+
+    override fun uninstallPackage(packageName: String): Boolean {
+        if (!ShizukuWireCodec.isValidPackageName(packageName)) return false
+        val result = runArgv(arrayOf("pm", "uninstall", packageName), timeoutSeconds = 30L)
+        return !result.timedOut &&
+            result.exitCode == 0 &&
+            result.stdout.contains("Success", ignoreCase = true)
+    }
+
+    override fun clearExternalAppCache(packageName: String): Boolean {
+        if (!ShizukuWireCodec.isValidPackageName(packageName)) return false
+        val root = resolveReadablePrimaryRoot() ?: return false
+        val expectedParent = try {
+            File(root, "Android/data/$packageName").canonicalPath
+        } catch (_: Exception) {
+            return false
+        }
+        val cacheDir = File(root, "Android/data/$packageName/cache")
+        if (!cacheDir.exists()) return true
+        val cacheCanonical = try {
+            cacheDir.canonicalPath
+        } catch (_: Exception) {
+            return false
+        }
+        if (cacheCanonical != "$expectedParent/cache" || !isAllowedDeleteTarget(cacheCanonical)) {
+            return false
+        }
+        return try {
+            val children = cacheDir.listFiles() ?: return false
+            var allOk = true
+            for (child in children) {
+                val childCanonical = try {
+                    child.canonicalPath
+                } catch (_: Exception) {
+                    allOk = false
+                    continue
+                }
+                if (!childCanonical.startsWith("$cacheCanonical/")) {
+                    allOk = false
+                    continue
+                }
+                if (!child.deleteRecursively()) {
+                    allOk = false
+                }
+            }
+            allOk
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun computeDirectoryBytes(root: File): Long {
+        val rootStat = readEntryStat(root) ?: return 0L
+        if (rootStat.isRegularFile) return rootStat.sizeBytes
+        if (!rootStat.isDirectory) return 0L
+        val stack = ArrayDeque<File>()
+        val visited = HashSet<String>(128)
+        stack.addLast(root)
+        var total = 0L
+        while (stack.isNotEmpty()) {
+            val dir = stack.pollLast() ?: break
+            val dirKey = dir.absolutePath
+            if (!visited.add(dirKey)) continue
+            val children = try {
+                dir.listFiles()
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            for (c in children) {
+                val stat = readEntryStat(c) ?: continue
+                if (stat.isSymlink) continue
+                if (stat.isDirectory) {
+                    stack.addLast(c)
+                } else if (stat.isRegularFile) {
+                    total += stat.sizeBytes
+                }
+            }
+        }
+        return total
+    }
+
+    override fun getDirectorySizeBytes(path: String): Long {
+        if (!isAllowedReadPath(path)) return -1L
+        return try {
+            val target = File(normalizeSlashes(path))
+            if (!target.exists() || !target.isDirectory) return -1L
+            computeDirectoryBytes(target)
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+
+    override fun listSubdirectorySizes(parentPath: String): String {
+        if (!isAllowedReadPath(parentPath)) return "${ShizukuWireCodec.ERROR_PREFIX}disallowed path"
+        return try {
+            val parent = File(normalizeSlashes(parentPath))
+            if (!parent.exists() || !parent.isDirectory) return ""
+            val children = parent.listFiles() ?: return "${ShizukuWireCodec.ERROR_PREFIX}unreadable"
+            val sb = StringBuilder()
+            var truncated = false
+            for (child in children) {
+                if (!child.isDirectory) continue
+                if (sb.length >= MAX_LIST_CHARS) {
+                    truncated = true
+                    break
+                }
+                val size = computeDirectoryBytes(child)
+                sb.append(
+                    ShizukuWireCodec.encodeRecord(
+                        child.name,
+                        child.absolutePath,
+                        size.toString(),
+                    )
+                ).append('\n')
+            }
+            if (truncated) sb.append(ShizukuWireCodec.TRUNCATED_MARKER).append('\n')
+            sb.toString()
+        } catch (e: Exception) {
+            "${ShizukuWireCodec.ERROR_PREFIX}${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    override fun listExternalCacheSizes(): String {
+        val root = resolveReadablePrimaryRoot() ?: return "${ShizukuWireCodec.ERROR_PREFIX}storage unavailable"
+        val dataDir = File(root, "Android/data")
+        if (!dataDir.exists() || !dataDir.isDirectory) return ""
+        return try {
+            val appDirs = dataDir.listFiles() ?: return "${ShizukuWireCodec.ERROR_PREFIX}unreadable"
+            val sb = StringBuilder()
+            var truncated = false
+            for (appDir in appDirs) {
+                if (!appDir.isDirectory) continue
+                val pkg = appDir.name
+                if (!ShizukuWireCodec.isValidPackageName(pkg)) continue
+                val cacheDir = File(appDir, "cache")
+                if (!cacheDir.exists() || !cacheDir.isDirectory) continue
+                val bytes = computeDirectoryBytes(cacheDir)
+                if (bytes <= 0L) continue
+                if (sb.length >= MAX_LIST_CHARS) {
+                    truncated = true
+                    break
+                }
+                sb.append(ShizukuWireCodec.encodeRecord(pkg, bytes.toString())).append('\n')
+            }
+            if (truncated) sb.append(ShizukuWireCodec.TRUNCATED_MARKER).append('\n')
+            sb.toString()
+        } catch (e: Exception) {
+            "${ShizukuWireCodec.ERROR_PREFIX}${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
     override fun startScan(rootPath: String): Int {
         val clean = rootPath.trim().trimEnd('/').ifEmpty { "/" }
-        val candidates = if (clean == "/storage/emulated/0" || clean == "/sdcard" || clean == "/storage/self/primary") {
-            listOf(clean, "/storage/emulated/0", "/sdcard", "/storage/self/primary").distinct()
+        val candidates = if (clean in primaryStorageRoots) {
+            (listOf(clean) + primaryStorageRoots).distinct()
         } else {
             listOf(clean)
         }
@@ -69,6 +484,7 @@ class ShizukuShellService : com.example.IShellService.Stub() {
         var chosen: File? = null
         var fallback: File? = null
         for (candidate in candidates) {
+            if (!isAllowedReadPath(candidate)) continue
             val dir = File(candidate)
             val existsDir = try {
                 dir.exists() && dir.isDirectory
@@ -95,75 +511,77 @@ class ShizukuShellService : com.example.IShellService.Stub() {
     }
 
     override fun nextScanChunk(scanId: Int, maxLines: Int): String {
-        val cursor = activeScans[scanId] ?: return "__EOF__"
+        val cursor = activeScans[scanId] ?: return ShizukuWireCodec.EOF_MARKER
         val limitLines = maxLines.coerceIn(100, 2000)
-        // Strict Binder-safe UTF-16 budget (~180 KB chars => ~360 KB wire, well below 1 MB Binder cap)
-        val maxChars = 180_000
-        val sb = StringBuilder(minOf(maxChars, 32_768))
+        val sb = StringBuilder(minOf(MAX_CHUNK_CHARS, 32_768))
         var emitted = 0
 
         synchronized(cursor) {
-            while (emitted < limitLines && sb.length < maxChars - 1024) {
+            while (emitted < limitLines && sb.length < MAX_CHUNK_CHARS - 1024) {
                 if (cursor.pendingFiles.hasNext()) {
                     val file = try {
                         cursor.pendingFiles.next()
                     } catch (_: Exception) {
                         continue
                     }
-                    try {
-                        if (file.isFile) {
-                            sb.append("F\t")
-                                .append(file.length().coerceAtLeast(0L))
-                                .append('\t')
-                                .append(file.lastModified())
-                                .append('\t')
-                                .append(file.absolutePath)
-                                .append('\n')
-                            emitted++
-                        }
-                    } catch (_: Exception) {
-                        // Skip unreadable entry and keep scanning
-                    }
+                    sb.append(
+                        ShizukuWireCodec.encodeRecord(
+                            "F",
+                            file.sizeBytes.toString(),
+                            file.lastModifiedMillis.toString(),
+                            file.absolutePath,
+                        )
+                    ).append('\n')
+                    emitted++
                 } else {
                     val nextEntry = cursor.dirStack.pollLast() ?: break
                     val dir = nextEntry.first
                     val depth = nextEntry.second
-                    val canonical = try {
-                        dir.canonicalPath
-                    } catch (_: Exception) {
+                    // Skip expensive canonicalPath on real directories (symlinks are skipped when queued).
+                    val dirStat = if (depth == 0) readEntryStat(dir) else null
+                    val dirKey = if (dirStat?.isSymlink == true || depth == 0) {
+                        try {
+                            dir.canonicalPath
+                        } catch (_: Exception) {
+                            dir.absolutePath
+                        }
+                    } else {
                         dir.absolutePath
                     }
-                    if (!cursor.visitedCanonical.add(canonical)) continue
+                    if (!cursor.visitedCanonical.add(dirKey)) continue
                     val children = try {
                         dir.listFiles()
                     } catch (_: Exception) {
                         null
                     }
                     if (children == null) {
-                        // Emit explicit unreadable marker so callers never treat it as empty
-                        sb.append("U\t0\t0\t").append(dir.absolutePath).append('\n')
+                        sb.append(
+                            ShizukuWireCodec.encodeRecord("U", "0", "0", dir.absolutePath)
+                        ).append('\n')
                         emitted++
                         continue
                     }
 
-                    // Emit folder marker so empty folders and root alias are always reported
-                    sb.append("D\t0\t0\t").append(dir.absolutePath).append('\n')
+                    sb.append(
+                        ShizukuWireCodec.encodeRecord("D", "0", "0", dir.absolutePath)
+                    ).append('\n')
                     emitted++
 
                     if (children.isNotEmpty()) {
                         val dirs = ArrayList<File>()
-                        val files = ArrayList<File>()
+                        val files = ArrayList<EntryPayload>()
+                        val nextDepth = depth + 1
                         for (c in children) {
-                            try {
-                                if (c.isDirectory) dirs.add(c) else if (c.isFile) files.add(c)
-                            } catch (_: Exception) {
+                            val stat = readEntryStat(c) ?: continue
+                            if (stat.isSymlink) continue
+                            if (stat.isDirectory) {
+                                if (nextDepth <= cursor.maxDepth) dirs.add(c)
+                            } else if (stat.isRegularFile) {
+                                files.add(EntryPayload(c.absolutePath, stat.sizeBytes, stat.lastModifiedMillis))
                             }
                         }
-                        val nextDepth = depth + 1
-                        if (nextDepth <= cursor.maxDepth) {
-                            for (d in dirs) {
-                                cursor.dirStack.addLast(d to nextDepth)
-                            }
+                        for (d in dirs) {
+                            cursor.dirStack.addLast(d to nextDepth)
                         }
                         cursor.pendingFiles = files.iterator()
                     }
@@ -172,7 +590,7 @@ class ShizukuShellService : com.example.IShellService.Stub() {
 
             if (emitted == 0 && !cursor.pendingFiles.hasNext() && cursor.dirStack.isEmpty()) {
                 activeScans.remove(scanId)
-                return "__EOF__"
+                return ShizukuWireCodec.EOF_MARKER
             }
         }
         return sb.toString()
@@ -182,41 +600,10 @@ class ShizukuShellService : com.example.IShellService.Stub() {
         activeScans.remove(scanId)
     }
 
-    override fun execCommand(command: String): String {
-        return try {
-            val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", command))
-            // Drain stderr asynchronously so large error streams never deadlock waitFor()
-            val errThread = Thread {
-                runCatching { process.errorStream.use { it.readBytes() } }
-            }.apply {
-                isDaemon = true
-                start()
-            }
-            val out = BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-                val sb = StringBuilder()
-                val buf = CharArray(8192)
-                // Keep strictly below Binder 1 MB transaction limit
-                val maxChars = 300_000
-                while (sb.length < maxChars) {
-                    val read = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
-                    if (read <= 0) break
-                    sb.append(buf, 0, read)
-                }
-                sb.toString()
-            }
-            process.waitFor()
-            runCatching { errThread.join(500) }
-            out
-        } catch (e: Exception) {
-            "ERR:${e.message}"
-        }
-    }
-
     override fun deletePath(path: String): Boolean {
-        val normalized = path.trim().trimEnd('/')
-        if (!isAllowedDeleteTarget(normalized)) return false
+        if (!isAllowedDeleteTarget(path)) return false
         return try {
-            val target = File(normalized)
+            val target = File(normalizeSlashes(path))
             if (!target.exists()) return true
             target.deleteRecursively()
         } catch (_: Exception) {
@@ -225,10 +612,9 @@ class ShizukuShellService : com.example.IShellService.Stub() {
     }
 
     override fun deleteEmptyDirectory(path: String): Boolean {
-        val normalized = path.trim().trimEnd('/')
-        if (!isAllowedDeleteTarget(normalized)) return false
+        if (!isAllowedDeleteTarget(path)) return false
         return try {
-            val target = File(normalized)
+            val target = File(normalizeSlashes(path))
             if (!target.exists()) return true
             if (!target.isDirectory) return false
             val children = target.listFiles() ?: return false
@@ -240,23 +626,31 @@ class ShizukuShellService : com.example.IShellService.Stub() {
     }
 
     override fun listDirectory(path: String): String {
+        if (!isAllowedReadPath(path)) return "${ShizukuWireCodec.ERROR_PREFIX}disallowed path"
         return try {
-            val dir = File(path)
+            val dir = File(normalizeSlashes(path))
             if (!dir.exists() || !dir.isDirectory) return ""
-            val children = dir.listFiles() ?: return ""
+            val children = dir.listFiles() ?: return "${ShizukuWireCodec.ERROR_PREFIX}unreadable"
             buildString {
+                var truncated = false
                 for (f in children) {
-                    if (length > 250_000) break
+                    if (length >= MAX_LIST_CHARS) {
+                        truncated = true
+                        break
+                    }
                     val kind = if (f.isDirectory) "D" else "F"
-                    val size = if (f.isDirectory) 0L else f.length()
-                    append(kind)
-                    append('\t')
-                    append(size)
-                    append('\t')
-                    append(f.lastModified())
-                    append('\t')
-                    append(f.name)
-                    append('\n')
+                    val size = if (f.isDirectory) 0L else f.length().coerceAtLeast(0L)
+                    append(
+                        ShizukuWireCodec.encodeRecord(
+                            kind,
+                            size.toString(),
+                            f.lastModified().toString(),
+                            f.name,
+                        )
+                    ).append('\n')
+                }
+                if (truncated) {
+                    append(ShizukuWireCodec.TRUNCATED_MARKER).append('\n')
                 }
             }
         } catch (_: Exception) {
@@ -265,8 +659,9 @@ class ShizukuShellService : com.example.IShellService.Stub() {
     }
 
     override fun pathExists(path: String): Boolean {
+        if (!isAllowedReadPath(path)) return false
         return try {
-            File(path).exists()
+            File(normalizeSlashes(path)).exists()
         } catch (_: Exception) {
             false
         }

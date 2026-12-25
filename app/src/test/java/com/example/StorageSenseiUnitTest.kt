@@ -125,7 +125,6 @@ class StorageSenseiUnitTest {
             scannedAtMillis = 1L,
             folders = mapOf("root" to rootFolder, "sub" to subFolder),
             files = listOf(video, doc),
-            filesById = mapOf("f1" to video, "f2" to doc),
             categorySummaries = emptyList(),
             largestFileSize = 700L,
             insight = null,
@@ -164,6 +163,26 @@ class StorageSenseiUnitTest {
         assertEquals(16000L, parsed.systemBytes)
         assertEquals(7000L, parsed.packageAppSizes["com.foo.bar"])
         assertEquals(1000L, parsed.packageCacheSizes["com.baz.qux"])
+    }
+
+    @Test
+    fun parseDiskStats_preservesIndexAlignmentOnMalformedEntry() {
+        val sample = """
+            Package Names: ["com.first", "com.bad", "com.third"]
+            App Sizes: [100, invalid, 300]
+            App Data Sizes: [200, null, 400]
+            Cache Sizes: [50, , 75]
+        """.trimIndent()
+        val parsed = com.example.shizuku.ShizukuManager.parseDiskStats(sample)
+        assertEquals(100L, parsed.packageAppSizes["com.first"])
+        assertEquals(null, parsed.packageAppSizes["com.bad"])
+        assertEquals(300L, parsed.packageAppSizes["com.third"])
+        assertEquals(200L, parsed.packageDataSizes["com.first"])
+        assertEquals(null, parsed.packageDataSizes["com.bad"])
+        assertEquals(400L, parsed.packageDataSizes["com.third"])
+        assertEquals(50L, parsed.packageCacheSizes["com.first"])
+        assertEquals(null, parsed.packageCacheSizes["com.bad"])
+        assertEquals(75L, parsed.packageCacheSizes["com.third"])
     }
 
     @Test
@@ -208,6 +227,7 @@ class StorageSenseiUnitTest {
         assertEquals(null, mgr.parseInstalledPackages(""))
         assertEquals(null, mgr.parseInstalledPackages("   \n  "))
         assertEquals(null, mgr.parseInstalledPackages("ERR:SecurityException"))
+        assertEquals(null, mgr.parseInstalledPackages("package:com.a.b\n__TRUNCATED__\n"))
         assertEquals(null, mgr.parseInstalledPackages("unrelated output without prefix"))
         assertEquals(
             setOf("com.alpha.app", "com.beta.keyboard"),
@@ -216,21 +236,65 @@ class StorageSenseiUnitTest {
     }
 
     @Test
-    fun protectedDeletePaths_blockSystemRootsAndAllowUserChildren() {
-        val allowed = com.example.shizuku.ShizukuShellService.Companion::isAllowedDeleteTarget
-        org.junit.Assert.assertFalse(allowed(""))
-        org.junit.Assert.assertFalse(allowed("/"))
-        org.junit.Assert.assertFalse(allowed("/system"))
-        org.junit.Assert.assertFalse(allowed("/data/data"))
-        org.junit.Assert.assertFalse(allowed("/storage/emulated/0"))
-        org.junit.Assert.assertFalse(allowed("/storage/emulated/0/"))
-        org.junit.Assert.assertFalse(allowed("/storage/emulated/0/Android/data"))
-        org.junit.Assert.assertFalse(allowed("/sdcard/Android/obb"))
-        org.junit.Assert.assertFalse(allowed("/storage/emulated/0/Download/../Android"))
-        org.junit.Assert.assertFalse(allowed("/storage/self/primary"))
-        assertTrue(allowed("/storage/emulated/0/Download/old.tmp"))
-        assertTrue(allowed("/storage/emulated/0/Android/data/com.removed.app"))
-        assertTrue(allowed("/sdcard/DCIM/.thumbnails"))
+    fun protectedDeletePaths_canonicalizesAndBlocksSymlinkEscapes() {
+        val identityResolver: (String) -> String? = { path ->
+            java.io.File(path).toPath().normalize().toString()
+        }
+        val check: (String) -> Boolean = { raw ->
+            com.example.shizuku.ShizukuShellService.isAllowedDeleteTarget(raw, identityResolver)
+        }
+        org.junit.Assert.assertFalse(check(""))
+        org.junit.Assert.assertFalse(check("/"))
+        org.junit.Assert.assertFalse(check("/system"))
+        org.junit.Assert.assertFalse(check("/data/data"))
+        org.junit.Assert.assertFalse(check("/storage/emulated/0"))
+        org.junit.Assert.assertFalse(check("/storage/emulated/0/"))
+        org.junit.Assert.assertFalse(check("/storage//emulated/./0/"))
+        org.junit.Assert.assertFalse(check("/storage/emulated/0/Android/data"))
+        org.junit.Assert.assertFalse(check("/sdcard/Android/obb"))
+        org.junit.Assert.assertFalse(check("/storage/emulated/0/Download/../Android/data"))
+        org.junit.Assert.assertFalse(check("/storage/self/primary"))
+        org.junit.Assert.assertFalse(check("/storage/emulated/0/bad\nname.tmp"))
+        org.junit.Assert.assertFalse(check("/storage/emulated/0/bad\tname.tmp"))
+        org.junit.Assert.assertFalse(check("/storage/emulated/0/bad\u0000name.tmp"))
+
+        // Simulated symlink escaping to /data/system must be rejected
+        org.junit.Assert.assertFalse(
+            com.example.shizuku.ShizukuShellService.isAllowedDeleteTarget("/storage/emulated/0/Download/link") {
+                "/data/system/packages.xml"
+            }
+        )
+        // Simulated symlink pointing back to root must be rejected
+        org.junit.Assert.assertFalse(
+            com.example.shizuku.ShizukuShellService.isAllowedDeleteTarget("/storage/emulated/0/Download/rootlink") {
+                "/storage/emulated/0"
+            }
+        )
+        // Canonicalization failure must fail closed
+        org.junit.Assert.assertFalse(
+            com.example.shizuku.ShizukuShellService.isAllowedDeleteTarget("/storage/emulated/0/Download/broken") {
+                null
+            }
+        )
+
+        assertTrue(check("/storage/emulated/0/Download/old.tmp"))
+        assertTrue(check("/storage/emulated/0/Android/data/com.removed.app"))
+        assertTrue(check("/sdcard/DCIM/.thumbnails"))
+    }
+
+    @Test
+    fun wireCodec_escapesAndRoundTripsTabsNewlinesAndBackslashes() {
+        val codec = com.example.shizuku.ShizukuWireCodec
+        val trickyPath = "/storage/emulated/0/Download/weird\tfile\nline\r\\end.txt"
+        val encoded = codec.encodeRecord("F", "4096", "12345", trickyPath)
+        org.junit.Assert.assertFalse(encoded.contains('\n'))
+        org.junit.Assert.assertFalse(encoded.contains('\r'))
+        assertEquals(listOf("F", "4096", "12345", trickyPath), codec.decodeRecord(encoded, 4))
+        assertEquals(null, codec.decodeRecord(codec.TRUNCATED_MARKER, 4))
+        assertEquals(null, codec.decodeRecord(codec.EOF_MARKER, 4))
+        assertTrue(codec.isValidPackageName("com.example.app"))
+        org.junit.Assert.assertFalse(codec.isValidPackageName("com.bad;rm -rf /"))
+        org.junit.Assert.assertFalse(codec.isValidPackageName("../evil.pkg"))
     }
 
     @Test
@@ -260,7 +324,6 @@ class StorageSenseiUnitTest {
             scannedAtMillis = 1L,
             folders = mapOf("root" to root, "a" to sub, "locked" to locked),
             files = listOf(f1, f2),
-            filesById = mapOf("f1" to f1, "f2" to f2),
             categorySummaries = emptyList(),
             largestFileSize = 400L,
             insight = null,
@@ -271,5 +334,222 @@ class StorageSenseiUnitTest {
         assertEquals(1, updated.totalFiles)
         assertEquals(null, updated.folders["a"])
         org.junit.Assert.assertFalse(updated.folders["locked"]?.isReadable == true)
+        assertEquals("keep.jpg", updated.filesById["f2"]?.name)
+    }
+
+    @Test
+    fun formatBytes_rollsOverUnitInsteadOfRendering1000() {
+        val us = java.util.Locale.US
+        assertEquals("1.00 MB", FormatUtils.formatBytes(999_500L, us))
+        assertEquals("1.00 MB", FormatUtils.formatBytes(999_999L, us))
+        assertEquals("1.00 GB", FormatUtils.formatBytes(999_500_000L, us))
+        assertEquals("100 KB", FormatUtils.formatBytes(99_950L, us))
+        assertEquals("10.0 KB", FormatUtils.formatBytes(9_995L, us))
+    }
+
+    @Test
+    fun formatRelativeTime_handlesFutureTimestampsWithoutJustNow() {
+        val future = System.currentTimeMillis() + 3_600_000L
+        val formatted = FormatUtils.formatRelativeTime(future, java.util.Locale.US)
+        assertEquals(FormatUtils.formatDate(future, java.util.Locale.US), formatted)
+    }
+
+    @Test
+    fun dominantCategory_returnsOtherWhenAllValuesAreZero() {
+        assertEquals(FileCategory.OTHER, FormatUtils.dominantCategory(emptyMap()))
+        assertEquals(
+            FileCategory.OTHER,
+            FormatUtils.dominantCategory(mapOf(FileCategory.VIDEOS to 0L, FileCategory.IMAGES to 0L)),
+        )
+        assertEquals(
+            FileCategory.AUDIO,
+            FormatUtils.dominantCategory(mapOf(FileCategory.VIDEOS to 0L, FileCategory.AUDIO to 50L)),
+        )
+    }
+
+    @Test
+    fun classifyFile_avoidsTypeScriptVideoCollision() {
+        assertEquals(FileCategory.OTHER, FormatUtils.classifyFile("index.ts", "application/octet-stream"))
+        assertEquals(FileCategory.VIDEOS, FormatUtils.classifyFile("broadcast.ts", "video/mp2t"))
+    }
+
+    @Test
+    fun shizukuAppTotals_preventsCacheDoubleCountingWhenCacheIncludedInData() {
+        val analyzer = com.example.data.SenseiToolsAnalyzer
+        val inflatedStats = com.example.shizuku.DiskStatsBreakdown(
+            appSizeBytes = 40L,
+            appDataBytes = 50L,
+            appCacheBytes = 20L,
+            systemBytes = 20L,
+            packageAppSizes = mapOf("com.a" to 40L),
+            packageDataSizes = mapOf("com.a" to 50L),
+            packageCacheSizes = mapOf("com.a" to 20L),
+        )
+        // usedBytes = 100, media = 10 -> 40 + 50 + 20 + 10 + 20 = 140 > 100 -> cache is inside data
+        val resolved = analyzer.resolveShizukuAppTotals(inflatedStats, usedBytes = 100L, mediaAndDownloadsBytes = 10L)
+        assertTrue(resolved.cacheIncludedInData)
+        assertEquals(30L, resolved.dataBytes)
+        assertEquals(90L, resolved.appsTotalBytes)
+
+        // When a package has 0 < data < cache, diskstats definitely excludes cache from data
+        val excludedStats = com.example.shizuku.DiskStatsBreakdown(
+            appSizeBytes = 40L,
+            appDataBytes = 10L,
+            appCacheBytes = 20L,
+            systemBytes = 20L,
+            packageDataSizes = mapOf("com.a" to 10L),
+            packageCacheSizes = mapOf("com.a" to 20L),
+        )
+        val resolvedExcluded = analyzer.resolveShizukuAppTotals(excludedStats, usedBytes = 100L, mediaAndDownloadsBytes = 10L)
+        org.junit.Assert.assertFalse(resolvedExcluded.cacheIncludedInData)
+        assertEquals(10L, resolvedExcluded.dataBytes)
+        assertEquals(70L, resolvedExcluded.appsTotalBytes)
+    }
+
+    @Test
+    fun orphanDetection_filtersDottedNonPackageFolders() {
+        val analyzer = com.example.data.SenseiToolsAnalyzer
+        val installed = setOf("com.android.chrome")
+        org.junit.Assert.assertFalse(analyzer.isOrphanPackageCandidate("backup.old", installed))
+        org.junit.Assert.assertFalse(analyzer.isOrphanPackageCandidate("temp.tmp", installed))
+        org.junit.Assert.assertFalse(analyzer.isOrphanPackageCandidate("my.folder", installed))
+        org.junit.Assert.assertFalse(analyzer.isOrphanPackageCandidate("v1.2", installed))
+        org.junit.Assert.assertFalse(analyzer.isOrphanPackageCandidate("android.media", installed))
+        org.junit.Assert.assertFalse(analyzer.isOrphanPackageCandidate("com.android.vending", installed))
+        assertTrue(analyzer.isOrphanPackageCandidate("com.removed.app", installed))
+        assertTrue(analyzer.isOrphanPackageCandidate("io.old.tool", installed))
+        assertTrue(analyzer.isOrphanPackageCandidate("org.removed", installed))
+    }
+
+    @Test
+    fun bytesToHex_encodesLeadingZerosAndLowercase() {
+        val bytes = byteArrayOf(0x00, 0x0A, 0x1F, 0xFF.toByte())
+        assertEquals("000a1fff", com.example.data.SenseiToolsAnalyzer.bytesToHex(bytes))
+    }
+
+    @Test
+    fun treemapLayout_groupsSmallSubOnePercentTilesIntoOther() {
+        val items = listOf(
+            TreemapItem("big", "Videos", 980L, true, FileCategory.VIDEOS, 10),
+            TreemapItem("small1", "a.txt", 5L, false, FileCategory.DOCUMENTS, 1),
+            TreemapItem("small2", "b.txt", 5L, false, FileCategory.DOCUMENTS, 1),
+            TreemapItem("small3", "c.txt", 5L, false, FileCategory.OTHER, 1),
+            TreemapItem("small4", "d.txt", 5L, false, FileCategory.OTHER, 1),
+        )
+        val result = TreemapLayout.computeWithOverflow(items, 400f, 300f)
+        assertEquals(2, result.rects.size)
+        assertEquals("big", result.rects.first().item.id)
+        assertEquals(TreemapLayout.OTHER_GROUP_ID, result.rects.last().item.id)
+        assertEquals(4, result.overflowItems.size)
+        assertEquals(20L, result.rects.last().item.sizeBytes)
+    }
+
+    @Test
+    fun treemapLayout_doesNotWrapSingleTinyItemIntoOther() {
+        val items = listOf(
+            TreemapItem("big", "Videos", 995L, true, FileCategory.VIDEOS, 10),
+            TreemapItem("tiny", "tiny.txt", 5L, false, FileCategory.DOCUMENTS, 1),
+        )
+        val result = TreemapLayout.computeWithOverflow(items, 400f, 300f)
+        assertEquals(2, result.rects.size)
+        assertTrue(result.overflowItems.isEmpty())
+        assertEquals("tiny", result.rects.last().item.id)
+    }
+
+    @Test
+    fun computeGrowthSummary_computesCategoryAndAppDeltas() {
+        val dayMs = 24L * 60L * 60L * 1000L
+        val now = 100L * dayMs
+        val h1 = com.example.data.StorageHistoryEntry(
+            timestampMillis = now - 35L * dayMs,
+            totalBytes = 1000L,
+            usedBytes = 400L,
+            freeBytes = 600L,
+            appsBytes = 200L,
+            userFilesBytes = 150L,
+            systemDataBytes = 50L,
+            categoryBytes = mapOf(FileCategory.VIDEOS to 100L, FileCategory.IMAGES to 50L),
+            topApps = listOf(
+                com.example.data.StorageHistoryApp("com.a", "App A", 120L),
+                com.example.data.StorageHistoryApp("com.b", "App B", 80L),
+            ),
+        )
+        val h2 = com.example.data.StorageHistoryEntry(
+            timestampMillis = now - 10L * dayMs,
+            totalBytes = 1000L,
+            usedBytes = 500L,
+            freeBytes = 500L,
+            appsBytes = 250L,
+            userFilesBytes = 200L,
+            systemDataBytes = 50L,
+            categoryBytes = mapOf(FileCategory.VIDEOS to 130L, FileCategory.IMAGES to 70L),
+            topApps = listOf(
+                com.example.data.StorageHistoryApp("com.a", "App A", 160L),
+                com.example.data.StorageHistoryApp("com.b", "App B", 90L),
+            ),
+        )
+        val h3 = com.example.data.StorageHistoryEntry(
+            timestampMillis = now,
+            totalBytes = 1000L,
+            usedBytes = 620L,
+            freeBytes = 380L,
+            appsBytes = 280L,
+            userFilesBytes = 290L,
+            systemDataBytes = 50L,
+            categoryBytes = mapOf(FileCategory.VIDEOS to 200L, FileCategory.IMAGES to 90L),
+            topApps = listOf(
+                com.example.data.StorageHistoryApp("com.a", "App A", 200L),
+                com.example.data.StorageHistoryApp("com.b", "App B", 80L),
+            ),
+        )
+
+        val summary7d = com.example.data.StoragePersistence.computeGrowthSummary(listOf(h1, h2, h3), 7, now)
+        assertEquals(h2.timestampMillis, summary7d?.baselineTimestampMillis)
+        assertEquals(120L, summary7d?.totalUsedDeltaBytes)
+        assertEquals(70L, summary7d?.categoryDeltas?.get(FileCategory.VIDEOS))
+        assertEquals(40L, summary7d?.topAppDeltas?.first()?.second)
+
+        val summary30d = com.example.data.StoragePersistence.computeGrowthSummary(listOf(h1, h2, h3), 30, now)
+        assertEquals(h1.timestampMillis, summary30d?.baselineTimestampMillis)
+        assertEquals(220L, summary30d?.totalUsedDeltaBytes)
+        assertEquals(80L, summary30d?.appsDeltaBytes)
+    }
+
+    @Test
+    fun reportExporterCsv_escapesQuotesCommasAndNeutralizesFormulas() {
+        val evilFile = FileEntry(
+            id = "e1",
+            documentId = "e1",
+            uriString = "file:///r/evil.csv",
+            name = "=SUM(A1:A2), \"bad\"",
+            mimeType = "text/csv",
+            sizeBytes = 1234L,
+            lastModified = 10L,
+            category = FileCategory.DOCUMENTS,
+            parentFolderId = "root",
+            relativePath = "+folder/evil.csv",
+            canDelete = true,
+        )
+        val root = FolderNode(
+            "root", "root", "file:///r", "Phone", "", null, 0, 1234L, 1, 1, 0, 0,
+            mapOf(FileCategory.DOCUMENTS to 1234L), emptyList(), listOf("e1"),
+        )
+        val scan = StorageScanResult(
+            source = ScannedSource("file:///r", "Phone", false, 1L, 1234L, 1),
+            rootFolderId = "root",
+            totalBytes = 1234L,
+            totalFiles = 1,
+            totalFolders = 0,
+            scannedAtMillis = 1L,
+            folders = mapOf("root" to root),
+            files = listOf(evilFile),
+            categorySummaries = emptyList(),
+            largestFileSize = 1234L,
+            insight = null,
+        )
+        val csv = com.example.data.StorageReportExporter.buildCsv(null, scan, emptyList())
+        assertTrue(csv.startsWith("section,name,path,category,size_bytes,size_formatted,items_or_copies,last_modified_ms"))
+        assertTrue(csv.contains("\"'=SUM(A1:A2), \"\"bad\"\"\""))
+        assertTrue(csv.contains("'+folder/evil.csv"))
     }
 }

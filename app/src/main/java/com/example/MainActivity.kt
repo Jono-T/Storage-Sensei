@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -30,6 +31,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Description
@@ -40,6 +43,7 @@ import androidx.compose.material.icons.outlined.SpaceDashboard
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.LightMode
@@ -47,6 +51,8 @@ import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PieChart
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SpaceDashboard
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,10 +68,14 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,6 +92,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.FileEntry
 import com.example.data.FormatUtils
+import com.example.data.ReportFormat
 import com.example.data.StorageScanner
 import com.example.data.StorageVolumeInfo
 import com.example.shizuku.ShizukuManager
@@ -94,16 +105,18 @@ import com.example.ui.components.DeleteFileConfirmDialog
 import com.example.ui.components.FileInspectorSheet
 import com.example.ui.components.OnboardingEmptyView
 import com.example.ui.components.ScanningOverlayBanner
-import com.example.ui.screens.AppCleanerScreen
-import com.example.ui.screens.AppControlScreen
-import com.example.ui.screens.CorpseFinderScreen
-import com.example.ui.screens.DeduplicatorScreen
 import com.example.ui.screens.FilesScreen
 import com.example.ui.screens.FoldersScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.MapScreen
-import com.example.ui.screens.SystemCleanerScreen
+import com.example.ui.screens.StorageContentRoute
+import com.example.ui.screens.StorageContentScreen
 import com.example.ui.screens.TypesScreen
+import com.example.ui.screens.tools.AppCleanerScreen
+import com.example.ui.screens.tools.AppControlScreen
+import com.example.ui.screens.tools.CorpseFinderScreen
+import com.example.ui.screens.tools.DeduplicatorScreen
+import com.example.ui.screens.tools.SystemCleanerScreen
 import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataSmall
 import com.example.ui.theme.StorageSenseiTheme
@@ -157,14 +170,44 @@ private fun StorageSenseiApp(
     val scope = rememberCoroutineScope()
     val palette = LocalSenseiPalette.current
 
-    // Refresh Shizuku & Usage Access state whenever returning from Settings/Shizuku
-    LaunchedEffect(lifecycleOwner) {
+    // Hoisted scroll states so switching tabs or drilling into folders preserves scroll positions
+    val homeListState = rememberLazyListState()
+    val filesListState = rememberLazyListState()
+    val typesListState = rememberLazyListState()
+    val folderListStates = remember { mutableStateMapOf<String, LazyListState>() }
+
+    // Refresh Shizuku & Usage Access state on resume; remove observer on dispose to avoid leaks
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.onResumeRefresh()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Predictive/system back navigation: unwind inspector, tool screens, storage content, drill-downs, then tabs to HOME
+    val canHandleBack = uiState.inspectedFile != null ||
+        uiState.activeTool != null ||
+        uiState.storageContentRoute != null ||
+        (uiState.activeTab == AppTab.MAP && uiState.treemapFolderStack.size > 1) ||
+        (uiState.activeTab == AppTab.FOLDERS && !uiState.showAllFoldersFlat && uiState.folderStack.size > 1) ||
+        (uiState.activeTab == AppTab.TYPES && uiState.selectedCategoryDetail != null) ||
+        uiState.activeTab != AppTab.HOME
+
+    BackHandler(enabled = canHandleBack) {
+        when {
+            uiState.inspectedFile != null -> viewModel.inspectFile(null)
+            uiState.activeTool != null -> viewModel.closeTool()
+            uiState.storageContentRoute != null -> viewModel.navigateBackStorageContent()
+            uiState.activeTab == AppTab.MAP && viewModel.navigateUpTreemap() -> Unit
+            uiState.activeTab == AppTab.FOLDERS && !uiState.showAllFoldersFlat && viewModel.navigateUpFolder() -> Unit
+            uiState.activeTab == AppTab.TYPES && viewModel.closeCategoryDetail() -> Unit
+            uiState.activeTab != AppTab.HOME -> viewModel.selectTab(AppTab.HOME)
+        }
     }
 
     LaunchedEffect(viewModel) {
@@ -310,6 +353,25 @@ private fun StorageSenseiApp(
         }
     }
 
+    val shareFiles: (List<FileEntry>) -> Unit = { files ->
+        if (files.size == 1) {
+            shareFile(files.first())
+        } else if (files.isNotEmpty()) {
+            val uris = ArrayList<Uri>(files.map { StorageScanner.toShareableUri(context, it) })
+            val commonMime = files.map { it.mimeType.ifBlank { "*/*" } }.distinct().singleOrNull() ?: "*/*"
+            val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = commonMime
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching {
+                context.startActivity(Intent.createChooser(intent, context.getString(R.string.action_share_file)))
+            }.onFailure {
+                scope.launch { snackbarHostState.showSnackbar("Could not share selected files.") }
+            }
+        }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavRail = maxWidth >= 700.dp
 
@@ -395,16 +457,25 @@ private fun StorageSenseiApp(
                 }
 
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                    if (uiState.activeTool == null) {
+                    if (uiState.activeTool == null && uiState.storageContentRoute == null) {
                         TopHeaderBar(
                             activeSourceName = uiState.activeResult?.source?.displayName,
                             activeSourceSize = uiState.activeResult?.totalBytes,
                             isScanning = uiState.scanState is ScanState.Scanning,
+                            isExporting = uiState.isExportingReport,
                             hasActiveResult = uiState.activeResult != null,
+                            canExportReport = uiState.activeResult != null || uiState.primaryStorage != null,
                             isDarkTheme = uiState.isDarkTheme,
                             isDynamicColor = uiState.isDynamicColor,
                             onAddFolder = launchAnyFolderPicker,
                             onRescan = viewModel::rescanActiveSource,
+                            onExportReport = { format ->
+                                viewModel.exportReport(format) { shareIntent ->
+                                    runCatching { context.startActivity(shareIntent) }.onFailure {
+                                        scope.launch { snackbarHostState.showSnackbar("No app available to share report.") }
+                                    }
+                                }
+                            },
                             onToggleTheme = viewModel::toggleTheme,
                             onToggleDynamicColor = viewModel::toggleDynamicColor,
                         )
@@ -424,8 +495,9 @@ private fun StorageSenseiApp(
                         }
                     }
 
-                    // Active Tool Sub-Screen OR Main Tab Content
+                    // Active Tool Sub-Screen OR Storage Content Drill-Down OR Main Tab Content
                     val tool = uiState.activeTool
+                    val contentRoute = uiState.storageContentRoute
                     if (tool != null) {
                         when (tool) {
                             SenseiTool.CORPSE_FINDER -> CorpseFinderScreen(
@@ -442,6 +514,7 @@ private fun StorageSenseiApp(
                             )
                             SenseiTool.SYSTEM_CLEANER -> SystemCleanerScreen(
                                 items = uiState.junkItems,
+                                capReason = uiState.junkCapReason,
                                 isScanning = uiState.isScanningJunk,
                                 shizukuReady = uiState.shizukuStatus.isReady,
                                 hasSafScan = uiState.activeResult != null,
@@ -469,6 +542,8 @@ private fun StorageSenseiApp(
                             )
                             SenseiTool.DEDUPLICATOR -> DeduplicatorScreen(
                                 groups = uiState.duplicateGroups,
+                                skippedCount = uiState.duplicateSkippedCount,
+                                skippedShizukuCount = uiState.duplicateSkippedShizukuCount,
                                 isScanning = uiState.isScanningDuplicates,
                                 progressProcessed = uiState.duplicateProgressProcessed,
                                 progressTotal = uiState.duplicateProgressTotal,
@@ -478,7 +553,8 @@ private fun StorageSenseiApp(
                                 onCancelScan = viewModel::cancelDuplicateScan,
                                 onPickFolder = launchAnyFolderPicker,
                                 onInspectFile = viewModel::inspectFile,
-                                onDeleteDuplicate = viewModel::requestDeleteFile,
+                                onDeleteDuplicate = { file -> viewModel.deleteFilesBatch(listOf(file)) },
+                                onDeleteDuplicatesBatch = viewModel::deleteFilesBatch,
                                 modifier = Modifier.weight(1f),
                             )
                             SenseiTool.APP_CONTROL -> AppControlScreen(
@@ -495,6 +571,48 @@ private fun StorageSenseiApp(
                                 modifier = Modifier.weight(1f),
                             )
                         }
+                    } else if (contentRoute != null) {
+                        StorageContentScreen(
+                            route = contentRoute,
+                            breakdown = uiState.primaryStorage,
+                            activeResult = uiState.activeResult,
+                            folderStack = uiState.storageContentFolderStack,
+                            sortOption = uiState.storageContentSort,
+                            showHidden = uiState.storageContentShowHidden,
+                            installedApps = uiState.installedApps,
+                            isLoadingApps = uiState.isLoadingApps,
+                            isRefreshing = uiState.isRefreshingPrimary || uiState.scanState is ScanState.Scanning,
+                            shizukuReady = uiState.shizukuStatus.isReady,
+                            onBack = { viewModel.navigateBackStorageContent() },
+                            onRefresh = {
+                                when (contentRoute) {
+                                    StorageContentRoute.Root -> viewModel.refreshPrimaryStorage()
+                                    StorageContentRoute.Apps -> viewModel.loadInstalledApps()
+                                    is StorageContentRoute.UserFiles -> {
+                                        if (uiState.activeResult != null) viewModel.rescanActiveSource()
+                                        else requestFullPhoneAccess(null)
+                                    }
+                                }
+                            },
+                            onOpenApps = { viewModel.openStorageContent(StorageContentRoute.Apps) },
+                            onOpenUserFiles = {
+                                val rootId = uiState.activeResult?.rootFolderId ?: ""
+                                viewModel.openStorageContent(StorageContentRoute.UserFiles(rootId))
+                            },
+                            onOpenSystemStorage = openSystemStorage,
+                            onScanWholePhone = { requestFullPhoneAccess(null) },
+                            onNavigateFolder = viewModel::navigateStorageContentFolder,
+                            onJumpBreadcrumb = viewModel::jumpStorageContentBreadcrumb,
+                            onSelectSort = viewModel::setStorageContentSort,
+                            onToggleShowHidden = viewModel::toggleStorageContentShowHidden,
+                            onInspectFile = viewModel::inspectFile,
+                            onLaunchApp = launchApp,
+                            onOpenAppInfo = openAppInfo,
+                            onForceStopApp = viewModel::forceStopApp,
+                            onClearAppCache = viewModel::clearAppCache,
+                            onUninstallApp = uninstallApp,
+                            modifier = Modifier.weight(1f),
+                        )
                     } else {
                         Crossfade(
                             targetState = uiState.activeTab,
@@ -505,8 +623,10 @@ private fun StorageSenseiApp(
                             when {
                                 tab == AppTab.HOME -> HomeScreen(
                                     primaryStorage = uiState.primaryStorage,
+                                    isRefreshing = uiState.isRefreshingPrimary || uiState.scanState is ScanState.Scanning,
                                     volumes = uiState.volumes,
                                     shizukuStatus = uiState.shizukuStatus,
+                                    shizukuBannerDismissed = uiState.shizukuBannerDismissed,
                                     hasUsageAccess = uiState.hasUsageAccess,
                                     hasAllFilesAccess = uiState.hasAllFilesAccess,
                                     corpseCount = uiState.corpses.size,
@@ -514,7 +634,20 @@ private fun StorageSenseiApp(
                                     cacheBytes = uiState.cacheTotalBytes,
                                     duplicateWastedBytes = uiState.duplicateWastedBytes,
                                     installedAppCount = uiState.installedApps.size,
+                                    scanDelta = uiState.scanDelta,
+                                    storageHistory = uiState.storageHistory,
+                                    growthSummary7d = uiState.growthSummary7d,
+                                    growthSummary30d = uiState.growthSummary30d,
+                                    isQuickScanning = uiState.isQuickScanning,
+                                    quickScanCompletedOnce = uiState.quickScanCompletedOnce,
+                                    isScanningCorpses = uiState.isScanningCorpses,
+                                    isScanningJunk = uiState.isScanningJunk,
+                                    isScanningCaches = uiState.isScanningCaches,
+                                    isScanningDuplicates = uiState.isScanningDuplicates,
+                                    onQuickScan = viewModel::runQuickScan,
                                     onShizukuAction = { ShizukuManager.requestPermissionOrConnect(context) },
+                                    onDismissShizukuBanner = { viewModel.setShizukuBannerDismissed(true) },
+                                    onShowShizukuBanner = { viewModel.setShizukuBannerDismissed(false) },
                                     onOpenUsageAccess = openUsageAccess,
                                     onScanWholePhone = { requestFullPhoneAccess(null) },
                                     onRefreshPrimary = {
@@ -524,12 +657,19 @@ private fun StorageSenseiApp(
                                         }
                                     },
                                     onOpenTool = viewModel::openTool,
+                                    onOpenStorageContentRoot = {
+                                        viewModel.openStorageContent(StorageContentRoute.Root)
+                                    },
+                                    onOpenApps = {
+                                        viewModel.openStorageContent(StorageContentRoute.Apps)
+                                    },
                                     onOpenUserFiles = {
-                                        if (activeResult != null) viewModel.selectTab(AppTab.FILES)
-                                        else requestFullPhoneAccess(null)
+                                        val rootId = activeResult?.rootFolderId ?: ""
+                                        viewModel.openStorageContent(StorageContentRoute.UserFiles(rootId))
                                     },
                                     onOpenSystemStorage = openSystemStorage,
                                     onAnalyzeVolume = launchVolumePicker,
+                                    listState = homeListState,
                                 )
 
                                 activeResult == null -> OnboardingEmptyView(
@@ -564,44 +704,71 @@ private fun StorageSenseiApp(
                                         viewModel.selectTab(AppTab.TYPES)
                                     },
                                     onJumpToInsight = viewModel::jumpToInsight,
+                                    scanDelta = uiState.scanDelta,
                                 )
 
                                 tab == AppTab.FILES -> FilesScreen(
                                     result = activeResult,
+                                    filteredState = uiState.filteredFilesState,
                                     searchQuery = uiState.fileSearchQuery,
                                     selectedCategory = uiState.fileCategoryFilter,
                                     sortOption = uiState.fileSortOption,
+                                    minSizeBytes = uiState.fileMinSizeBytes,
+                                    olderThanDays = uiState.fileOlderThanDays,
                                     onSearchChange = viewModel::updateFileSearch,
                                     onSelectCategory = viewModel::selectFileCategoryFilter,
                                     onSelectSort = viewModel::selectFileSort,
+                                    onSetMinSize = viewModel::setFileMinSizeFilter,
+                                    onSetOlderDays = viewModel::setFileOlderFilter,
+                                    onClearFilters = viewModel::clearFileFilters,
                                     onInspectFile = viewModel::inspectFile,
+                                    onShareBatch = shareFiles,
+                                    onDeleteBatch = viewModel::deleteFilesBatch,
+                                    listState = filesListState,
                                 )
 
-                                tab == AppTab.FOLDERS -> FoldersScreen(
-                                    result = activeResult,
-                                    folderStack = uiState.folderStack,
-                                    searchQuery = uiState.folderSearchQuery,
-                                    sortOption = uiState.folderSortOption,
-                                    showAllFlat = uiState.showAllFoldersFlat,
-                                    onSearchChange = viewModel::updateFolderSearch,
-                                    onSelectSort = viewModel::selectFolderSort,
-                                    onToggleFlatMode = viewModel::setShowAllFoldersFlat,
-                                    onDrillIntoFolder = viewModel::drillIntoExplorerFolder,
-                                    onJumpBreadcrumb = viewModel::jumpFolderBreadcrumb,
-                                    onNavigateUp = viewModel::navigateUpFolder,
-                                    onInspectFile = viewModel::inspectFile,
-                                )
+                                tab == AppTab.FOLDERS -> {
+                                    val folderKey = if (uiState.showAllFoldersFlat) {
+                                        "__flat__"
+                                    } else {
+                                        uiState.folderStack.lastOrNull() ?: activeResult.rootFolderId
+                                    }
+                                    val folderListState = folderListStates.getOrPut(folderKey) { LazyListState() }
+                                    FoldersScreen(
+                                        result = activeResult,
+                                        foldersViewState = uiState.foldersViewState,
+                                        folderStack = uiState.folderStack,
+                                        searchQuery = uiState.folderSearchQuery,
+                                        sortOption = uiState.folderSortOption,
+                                        showAllFlat = uiState.showAllFoldersFlat,
+                                        onSearchChange = viewModel::updateFolderSearch,
+                                        onSelectSort = viewModel::selectFolderSort,
+                                        onToggleFlatMode = viewModel::setShowAllFoldersFlat,
+                                        onDrillIntoFolder = viewModel::drillIntoExplorerFolder,
+                                        onJumpBreadcrumb = viewModel::jumpFolderBreadcrumb,
+                                        onNavigateUp = viewModel::navigateUpFolder,
+                                        onOpenInMap = viewModel::openFolderInMap,
+                                        onInspectFile = viewModel::inspectFile,
+                                        onShareBatch = shareFiles,
+                                        onDeleteBatch = viewModel::deleteItemsBatch,
+                                        listState = folderListState,
+                                    )
+                                }
 
                                 tab == AppTab.TYPES -> TypesScreen(
                                     result = activeResult,
+                                    categoryFilesState = uiState.categoryFilesState,
                                     selectedCategoryDetail = uiState.selectedCategoryDetail,
                                     highlightedCategory = uiState.highlightedChartCategory,
                                     categorySearchQuery = uiState.categorySearchQuery,
+                                    categorySortOption = uiState.categorySortOption,
                                     onHighlightCategory = viewModel::highlightChartCategory,
                                     onOpenCategoryDetail = viewModel::openCategoryDetail,
                                     onCloseCategoryDetail = viewModel::closeCategoryDetail,
                                     onCategorySearchChange = viewModel::updateCategorySearch,
+                                    onSelectCategorySort = viewModel::selectCategorySort,
                                     onInspectFile = viewModel::inspectFile,
+                                    listState = typesListState,
                                 )
                             }
                         }
@@ -642,14 +809,19 @@ private fun TopHeaderBar(
     activeSourceName: String?,
     activeSourceSize: Long?,
     isScanning: Boolean,
+    isExporting: Boolean,
     hasActiveResult: Boolean,
+    canExportReport: Boolean,
     isDarkTheme: Boolean,
     isDynamicColor: Boolean,
     onAddFolder: () -> Unit,
     onRescan: () -> Unit,
+    onExportReport: (ReportFormat) -> Unit,
     onToggleTheme: () -> Unit,
     onToggleDynamicColor: () -> Unit,
 ) {
+    var exportMenuExpanded by remember { mutableStateOf(false) }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -702,6 +874,42 @@ private fun TopHeaderBar(
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (canExportReport) {
+                Box {
+                    IconButton(
+                        onClick = { exportMenuExpanded = true },
+                        enabled = !isExporting,
+                        modifier = Modifier.testTag("header_export_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FileDownload,
+                            contentDescription = stringResource(R.string.action_export_report),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = exportMenuExpanded,
+                        onDismissRequest = { exportMenuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.action_export_csv)) },
+                            onClick = {
+                                exportMenuExpanded = false
+                                onExportReport(ReportFormat.CSV)
+                            },
+                            modifier = Modifier.testTag("export_csv_item"),
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.action_export_json)) },
+                            onClick = {
+                                exportMenuExpanded = false
+                                onExportReport(ReportFormat.JSON)
+                            },
+                            modifier = Modifier.testTag("export_json_item"),
+                        )
+                    }
+                }
+            }
             if (hasActiveResult) {
                 IconButton(
                     onClick = onRescan,

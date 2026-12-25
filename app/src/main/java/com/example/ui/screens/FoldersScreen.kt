@@ -1,9 +1,12 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,7 +21,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -26,11 +31,19 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOff
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -42,6 +55,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +76,7 @@ import com.example.data.FolderNode
 import com.example.data.FolderSortOption
 import com.example.data.FormatUtils
 import com.example.data.StorageScanResult
+import com.example.ui.FoldersViewState
 import com.example.ui.components.BreadcrumbBar
 import com.example.ui.components.EmptyFilterState
 import com.example.ui.components.FileRowItem
@@ -73,6 +88,7 @@ import com.example.ui.theme.MonoDataSmall
 @Composable
 fun FoldersScreen(
     result: StorageScanResult,
+    foldersViewState: FoldersViewState,
     folderStack: List<String>,
     searchQuery: String,
     sortOption: FolderSortOption,
@@ -83,54 +99,47 @@ fun FoldersScreen(
     onDrillIntoFolder: (String) -> Unit,
     onJumpBreadcrumb: (Int) -> Unit,
     onNavigateUp: () -> Boolean,
+    onOpenInMap: (String) -> Unit,
     onInspectFile: (FileEntry) -> Unit,
+    onShareBatch: (List<FileEntry>) -> Unit,
+    onDeleteBatch: (List<FileEntry>, List<FolderNode>) -> Unit,
     modifier: Modifier = Modifier,
+    listState: LazyListState = rememberLazyListState(),
 ) {
     val palette = LocalSenseiPalette.current
     var sortExpanded by remember { mutableStateOf(false) }
+    var isSelectionMode by remember { mutableStateOf(false) }
+    var selectedFolderIds by remember { mutableStateOf(setOf<String>()) }
+    var selectedFileIds by remember { mutableStateOf(setOf<String>()) }
+    var confirmBatchDelete by remember { mutableStateOf(false) }
 
-    val currentFolderId = folderStack.lastOrNull() ?: result.rootFolderId
-    val currentFolder = result.folders[currentFolderId] ?: result.folders[result.rootFolderId]
-
-    BackHandler(enabled = !showAllFlat && folderStack.size > 1) {
-        onNavigateUp()
-    }
-
-    val foldersToShow = remember(result, currentFolder, searchQuery, sortOption, showAllFlat) {
-        val q = searchQuery.trim().lowercase()
-        val base = if (showAllFlat || q.isNotEmpty()) {
-            result.folders.values.filter { it.id != result.rootFolderId }
+    BackHandler(enabled = isSelectionMode || (!showAllFlat && folderStack.size > 1)) {
+        if (isSelectionMode) {
+            isSelectionMode = false
+            selectedFolderIds = emptySet()
+            selectedFileIds = emptySet()
         } else {
-            currentFolder?.childFolderIds?.mapNotNull { result.folders[it] }.orEmpty()
-        }
-        val matching = if (q.isEmpty()) base else base.filter {
-            it.name.lowercase().contains(q) || it.relativePath.lowercase().contains(q)
-        }
-        when (sortOption) {
-            FolderSortOption.SIZE_DESC -> matching.sortedByDescending { it.totalBytes }
-            FolderSortOption.SIZE_ASC -> matching.sortedBy { it.totalBytes }
-            FolderSortOption.NAME_ASC -> matching.sortedBy { it.name.lowercase() }
-            FolderSortOption.FILES_DESC -> matching.sortedByDescending { it.recursiveFileCount }
+            onNavigateUp()
         }
     }
 
-    val directFiles = remember(result, currentFolder, showAllFlat, searchQuery) {
-        if (showAllFlat || searchQuery.isNotBlank() || currentFolder == null) {
-            emptyList()
-        } else {
-            currentFolder.childFileIds
-                .mapNotNull { result.filesById[it] }
-                .sortedByDescending { it.sizeBytes }
-        }
-    }
+    val foldersToShow = foldersViewState.folders
+    val directFiles = foldersViewState.directFiles
+    val referenceSize = foldersViewState.referenceSizeBytes
 
-    val referenceSize = remember(currentFolder, result, showAllFlat, searchQuery) {
-        if (showAllFlat || searchQuery.isNotBlank()) {
-            result.totalBytes.coerceAtLeast(1L)
-        } else {
-            (currentFolder?.totalBytes ?: result.totalBytes).coerceAtLeast(1L)
-        }
+    val selectedFolders = remember(foldersToShow, selectedFolderIds) {
+        foldersToShow.filter { it.id in selectedFolderIds }
     }
+    val selectedFiles = remember(directFiles, selectedFileIds) {
+        directFiles.filter { it.id in selectedFileIds }
+    }
+    val totalSelectedCount = selectedFolders.size + selectedFiles.size
+    val totalVisibleCount = foldersToShow.size + directFiles.size
+    val totalSelectedBytes = remember(selectedFolders, selectedFiles) {
+        selectedFolders.sumOf { it.totalBytes } + selectedFiles.sumOf { it.sizeBytes }
+    }
+    val deletableFiles = remember(selectedFiles) { selectedFiles.filter { it.canDelete } }
+    val canDeleteSelection = deletableFiles.isNotEmpty() || selectedFolders.isNotEmpty()
 
     Column(modifier = modifier.fillMaxSize()) {
         // Search + Sort row
@@ -234,42 +243,156 @@ fun FoldersScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Hierarchy vs All Nested toggle
+        // Hierarchy vs All Nested toggle + Select button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(start = 16.dp, end = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            FilterChip(
-                selected = !showAllFlat,
-                onClick = { onToggleFlatMode(false) },
-                leadingIcon = {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = !showAllFlat,
+                    onClick = { onToggleFlatMode(false) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.AccountTree,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    label = { Text(stringResource(R.string.action_tree_folders)) },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.testTag("folders_mode_tree"),
+                )
+                FilterChip(
+                    selected = showAllFlat,
+                    onClick = { onToggleFlatMode(true) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Layers,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    label = { Text("${stringResource(R.string.action_flat_folders)} (${result.totalFolders})") },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.testTag("folders_mode_flat"),
+                )
+            }
+            if (!isSelectionMode && totalVisibleCount > 0) {
+                IconButton(
+                    onClick = { isSelectionMode = true },
+                    modifier = Modifier.testTag("folders_select_mode_button"),
+                ) {
                     Icon(
-                        imageVector = Icons.Rounded.AccountTree,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
+                        imageVector = Icons.Rounded.CheckBox,
+                        contentDescription = stringResource(R.string.action_select),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(19.dp),
                     )
-                },
-                label = { Text(stringResource(R.string.action_tree_folders)) },
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.testTag("folders_mode_tree"),
-            )
-            FilterChip(
-                selected = showAllFlat,
-                onClick = { onToggleFlatMode(true) },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Layers,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                },
-                label = { Text("${stringResource(R.string.action_flat_folders)} (${result.totalFolders})") },
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.testTag("folders_mode_flat"),
-            )
+                }
+            }
+        }
+
+        // Contextual multi-select batch bar
+        AnimatedVisibility(visible = isSelectionMode) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("folders_batch_bar"),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = {
+                                isSelectionMode = false
+                                selectedFolderIds = emptySet()
+                                selectedFileIds = emptySet()
+                            },
+                            modifier = Modifier.testTag("folders_batch_close"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(R.string.cd_close),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = stringResource(R.string.selected_count_fmt, totalSelectedCount),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = FormatUtils.formatBytes(totalSelectedBytes),
+                                style = MonoDataSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = {
+                                if (totalSelectedCount == totalVisibleCount && totalVisibleCount > 0) {
+                                    selectedFolderIds = emptySet()
+                                    selectedFileIds = emptySet()
+                                } else {
+                                    selectedFolderIds = foldersToShow.map { it.id }.toSet()
+                                    selectedFileIds = directFiles.map { it.id }.toSet()
+                                }
+                            },
+                            modifier = Modifier.testTag("folders_select_all_button"),
+                        ) {
+                            Text(
+                                text = if (totalSelectedCount == totalVisibleCount && totalVisibleCount > 0) {
+                                    stringResource(R.string.action_clear)
+                                } else {
+                                    stringResource(R.string.action_select_all)
+                                }
+                            )
+                        }
+                        IconButton(
+                            onClick = { onShareBatch(selectedFiles) },
+                            enabled = selectedFiles.isNotEmpty(),
+                            modifier = Modifier.testTag("folders_batch_share_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Share,
+                                contentDescription = stringResource(R.string.action_share_file),
+                            )
+                        }
+                        IconButton(
+                            onClick = { confirmBatchDelete = true },
+                            enabled = canDeleteSelection,
+                            modifier = Modifier.testTag("folders_batch_delete_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = stringResource(R.string.action_delete_file),
+                                tint = if (canDeleteSelection) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    palette.textTertiary
+                                },
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         if (!showAllFlat && searchQuery.isBlank()) {
@@ -310,6 +433,7 @@ fun FoldersScreen(
             )
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
@@ -335,15 +459,52 @@ fun FoldersScreen(
                     }
 
                     items(foldersToShow, key = { it.id }) { folder ->
-                        FolderRowItem(
-                            folder = folder,
-                            referenceBytes = referenceSize,
-                            showFullPath = showAllFlat || searchQuery.isNotBlank(),
-                            onClick = { onDrillIntoFolder(folder.id) },
-                        )
+                        if (isSelectionMode) {
+                            val isChecked = folder.id in selectedFolderIds
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedFolderIds = if (isChecked) selectedFolderIds - folder.id else selectedFolderIds + folder.id
+                                    }
+                                    .padding(start = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        selectedFolderIds = if (checked) selectedFolderIds + folder.id else selectedFolderIds - folder.id
+                                    },
+                                )
+                                FolderRowItem(
+                                    folder = folder,
+                                    referenceBytes = referenceSize,
+                                    showFullPath = showAllFlat || searchQuery.isNotBlank(),
+                                    onClick = {
+                                        selectedFolderIds = if (isChecked) selectedFolderIds - folder.id else selectedFolderIds + folder.id
+                                    },
+                                    onLongClick = null,
+                                    onOpenInMap = { onOpenInMap(folder.id) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        } else {
+                            FolderRowItem(
+                                folder = folder,
+                                referenceBytes = referenceSize,
+                                showFullPath = showAllFlat || searchQuery.isNotBlank(),
+                                onClick = { onDrillIntoFolder(folder.id) },
+                                onLongClick = {
+                                    isSelectionMode = true
+                                    selectedFolderIds = setOf(folder.id)
+                                    selectedFileIds = emptySet()
+                                },
+                                onOpenInMap = { onOpenInMap(folder.id) },
+                            )
+                        }
                         HorizontalDivider(
                             color = palette.hairline.copy(alpha = 0.45f),
-                            modifier = Modifier.padding(start = 68.dp),
+                            modifier = Modifier.padding(start = if (isSelectionMode) 112.dp else 68.dp),
                         )
                     }
                 }
@@ -362,7 +523,7 @@ fun FoldersScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = FormatUtils.formatBytes(directFiles.sumOf { it.sizeBytes }),
+                                text = FormatUtils.formatBytes(foldersViewState.directFilesTotalBytes),
                                 style = MonoDataSmall,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -371,42 +532,130 @@ fun FoldersScreen(
 
                     val maxDirect = directFiles.firstOrNull()?.sizeBytes ?: 0L
                     items(directFiles, key = { "df_${it.id}" }) { file ->
-                        FileRowItem(
-                            file = file,
-                            maxReferenceBytes = maxDirect,
-                            showPath = false,
-                            onClick = { onInspectFile(file) },
-                        )
+                        if (isSelectionMode) {
+                            val isChecked = file.id in selectedFileIds
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedFileIds = if (isChecked) selectedFileIds - file.id else selectedFileIds + file.id
+                                    }
+                                    .padding(start = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        selectedFileIds = if (checked) selectedFileIds + file.id else selectedFileIds - file.id
+                                    },
+                                )
+                                FileRowItem(
+                                    file = file,
+                                    maxReferenceBytes = maxDirect,
+                                    showPath = false,
+                                    onClick = {
+                                        selectedFileIds = if (isChecked) selectedFileIds - file.id else selectedFileIds + file.id
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        } else {
+                            FileRowItem(
+                                file = file,
+                                maxReferenceBytes = maxDirect,
+                                showPath = false,
+                                onClick = { onInspectFile(file) },
+                                onLongClick = {
+                                    isSelectionMode = true
+                                    selectedFileIds = setOf(file.id)
+                                    selectedFolderIds = emptySet()
+                                },
+                            )
+                        }
                         HorizontalDivider(
                             color = palette.hairline.copy(alpha = 0.45f),
-                            modifier = Modifier.padding(start = 68.dp),
+                            modifier = Modifier.padding(start = if (isSelectionMode) 112.dp else 68.dp),
                         )
                     }
                 }
             }
         }
     }
+
+    if (confirmBatchDelete) {
+        val deleteBytes = deletableFiles.sumOf { it.sizeBytes } + selectedFolders.sumOf { it.totalBytes }
+        AlertDialog(
+            onDismissRequest = { confirmBatchDelete = false },
+            title = {
+                Text(stringResource(R.string.folders_batch_delete_title, deletableFiles.size + selectedFolders.size))
+            },
+            text = {
+                Text(
+                    if (deletableFiles.isEmpty()) {
+                        stringResource(R.string.folders_batch_delete_folders_only, selectedFolders.size)
+                    } else {
+                        stringResource(
+                            R.string.folders_batch_delete_body,
+                            deletableFiles.size,
+                            selectedFolders.size,
+                            FormatUtils.formatBytes(deleteBytes),
+                        )
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmBatchDelete = false
+                        onDeleteBatch(deletableFiles, selectedFolders)
+                        isSelectionMode = false
+                        selectedFolderIds = emptySet()
+                        selectedFileIds = emptySet()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    modifier = Modifier.testTag("folders_confirm_batch_delete"),
+                ) {
+                    Text(stringResource(R.string.action_confirm_delete))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBatchDelete = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FolderRowItem(
     folder: FolderNode,
     referenceBytes: Long,
     showFullPath: Boolean,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)?,
+    onOpenInMap: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val palette = LocalSenseiPalette.current
     val share = if (referenceBytes > 0L) (folder.totalBytes.toFloat() / referenceBytes.toFloat()).coerceIn(0f, 1f) else 0f
     val dominantColor = palette.colorFor(FormatUtils.dominantCategory(folder.categoryBytes))
 
     Surface(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
             .testTag("folder_row_${folder.id}"),
         color = Color.Transparent,
     ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp)) {
+        Column(modifier = Modifier.padding(start = 16.dp, end = 6.dp, top = 11.dp, bottom = 11.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -415,7 +664,7 @@ private fun FolderRowItem(
                     modifier = Modifier
                         .size(40.dp)
                         .clip(RoundedCornerShape(11.dp))
-                        .background(palette.folder.copy(alpha = 0.14f)),
+                        .background(dominantColor.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -436,9 +685,17 @@ private fun FolderRowItem(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     val meta = if (showFullPath && folder.relativePath.isNotEmpty()) {
-                        "${folder.relativePath} · ${folder.recursiveFileCount} files"
+                        stringResource(
+                            R.string.folder_meta_path_fmt,
+                            folder.relativePath,
+                            folder.recursiveFileCount,
+                        )
                     } else {
-                        "${folder.recursiveFileCount} files · ${folder.recursiveFolderCount} folders"
+                        stringResource(
+                            R.string.folder_meta_counts_fmt,
+                            folder.recursiveFileCount,
+                            folder.recursiveFolderCount,
+                        )
                     }
                     Text(
                         text = meta,
@@ -448,7 +705,7 @@ private fun FolderRowItem(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Spacer(modifier = Modifier.width(10.dp))
+                Spacer(modifier = Modifier.width(8.dp))
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
                         text = FormatUtils.formatBytes(folder.totalBytes),
@@ -461,12 +718,22 @@ private fun FolderRowItem(
                         color = dominantColor,
                     )
                 }
-                Spacer(modifier = Modifier.width(4.dp))
+                IconButton(
+                    onClick = onOpenInMap,
+                    modifier = Modifier.testTag("folder_open_map_${folder.id}"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.GridView,
+                        contentDescription = stringResource(R.string.action_open_in_map),
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                     contentDescription = null,
                     tint = palette.textTertiary,
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.padding(end = 6.dp).size(18.dp),
                 )
             }
 

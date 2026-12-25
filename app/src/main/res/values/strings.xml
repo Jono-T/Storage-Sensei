@@ -126,4 +126,235 @@
     <string name="cd_more_options">More options</string>
     <string name="cd_back">Back</string>
     <string name="cd_close">Close</string>
+
+    <!-- Common & Volume -->
+    <string name="label_root">Root</string>
+    <string name="tap_to_browse_scan">Tap to browse &amp; scan</string>
+    <string name="action_clear_filters">Clear filters</string>
+    <string name="action_copy_value">Copy %1$s</string>
+    <string name="copied_to_clipboard">Copied %1$s</string>
+    <string name="label_copied">Copied</string>
+
+    <!-- Home & Shizuku -->
+    <string name="shizuku_connected">Shizuku Connected</string>
+    <string name="shizuku_permission_needed">Shizuku Permission Needed</string>
+    <string name="shizuku_connecting">Connecting to Shizuku…</string>
+    <string name="shizuku_stopped">Shizuku Stopped</string>
+    <string name="shizuku_not_installed">Shizuku Not Installed</string>
+    <string name="shizuku_connected_desc">%1$s · Full deep scan enabled</string>
+    <string name="shizuku_permission_desc">Grant access for CorpseFinder, AppCleaner &amp; exact stats</string>
+    <string name="shizuku_connecting_desc">Binding privileged UserService…</string>
+    <string name="shizuku_stopped_desc">Start Shizuku to unlock full app &amp; orphan folder scans</string>
+    <string name="shizuku_not_installed_desc">Optional: unlocks Android/data, caches &amp; app controls</string>
+    <string name="shizuku_action_authorize">Authorize</string>
+    <string name="shizuku_action_start">Start</string>
+    <string name="shizuku_action_get">Get</string>
+    <string name="shizuku_dismiss">Dismiss</string>
+    <string name="shizuku_show_status">Show Shizuku status</string>
+    <string name="usage_access_hint">Or grant Usage Access for exact app sizes</string>
+    <string name="badge_shizuku">Shizuku</string>
+    <string name="badge_usage_stats">UsageStats</string>
+    <string name="badge_estimate">Estimate</string>
+    <string name="bytes_used_fmt">%1$s used</string>
+    <string name="action_grant_and_scan_phone">Grant Access &amp; Scan Whole Phone</string>
+    <string name="tool_badge_found_fmt">%1$d found</string>
+    <string name="tool_badge_dup_fmt">%1$s dup</string>
+    <string name="tool_badge_apps_fmt">%1$d apps</string>
+
+    <!-- Map & Treemap -->
+    <string name="map_counts_fmt">%1$d files · %2$d folders</string>
+    <string name="map_hint">Tap any block to inspect · Double-tap folders to zoom in</string>
+    <string name="action_inspect">Inspect</string>
+    <string name="action_view_items">View items</string>
+    <string name="volumes_detected_fmt">%1$d detected</string>
+    <string name="treemap_other_group_fmt">+%1$d smaller</string>
+    <string name="treemap_other_sheet_title">%1$d smaller items</string>
+    <string name="treemap_other_sheet_subtitle">Total %1$s · Tap an item to open or inspect</string>
+    <string name="treemap_heat_legend_small">Smaller</string>
+    <string name="treemap_heat_legend_large">Largest</string>
+    <string name="treemap_tile_a11y_folder">%1$s, folder, %2$s, %3$d files</string>
+    <string name="treemap_tile_a11y_file">%1$s, %2$s</string>
+
+    <!-- Files & Multi-Select -->
+    <string name="files_status_fmt">%1$d files · %2$s</string>
+    <string name="filter_large_files">&gt; 100 MB</string>
+    <string name="filter_older_6_months">Older than 6 months</string>
+    <string name="action_select">Select</string>
+    <string name="action_select_all">Select all</string>
+    <string name="action_clear">Clear</string>
+    <string name="selected_count_fmt">%1$d selected</string>
+    <string name="selected_count_size_fmt">%1$d selected · %2$s</string>
+    <string name="batch_delete_title">Delete %1$d selected file(s)?</string>
+    <string name="batch_delete_body">Permanently remove %1$d file(s) totaling %2$s? This cannot be undone.</string>
+    <string name="batch_delete_skipped_note">%1$d read-only file(s) cannot be deleted and will be skipped.</string>
+
+    <!-- Folders -->
+    <string name="folder_meta_path_fmt">%1$s · %2$d files</string>
+    <string name="folder_meta_counts_fmt">%1$d files · %2$d folders</string>
+    <string name="action_open_in_map">Open in Map</string>
+
+    <!-- Types -->
+    <string name="types_hint">Tap a slice to highlight · Tap a category card to view files</string>
+    <string name="types_files_share_fmt">%1$d files · %2$s</string>
+    <string name="types_files_count_fmt">%1$d files</string>
+    <string name="types_zero_files">0 files</string>
+    <string name="donut_slice_a11y">%1$s, %2$s, %3$s</string>
+    <string name="donut_slices_a11y_label">Categories in chart</string>
+
+    <!-- Tools Shared -->
+    <string name="action_connect_shizuku">Connect Shizuku</string>
+    <string name="action_retry_scan">Retry Scan</string>
+    <string name="action_pick_folder">Pick Folder</string>
+    <string name="action_usage_access">Usage Access</string>
+    <string name="action_clean_all">Clean All</string>
+    <string name="action_delete">Delete</string>
+
+    <!-- CorpseFinder -->
+    <string name="corpse_subtitle_fmt">%1$d leftover folders · %2$s</string>
+    <string name="corpse_requires_shizuku_subtitle">Requires Shizuku for safe detection</string>
+    <string name="corpse_shizuku_banner">CorpseFinder requires Shizuku so every installed app (including keyboards, plugins, and background services) is checked before flagging leftovers. Scanning is disabled without Shizuku to prevent data loss.</string>
+    <string name="corpse_summary_fmt">%1$d orphan folders · %2$s</string>
+    <string name="corpse_empty_title">No orphaned app data found</string>
+    <string name="corpse_empty_shizuku_title">Shizuku required</string>
+    <string name="corpse_empty_clean">Your Android app folders look clean.</string>
+    <string name="corpse_empty_connect">Connect Shizuku to safely detect data belonging to uninstalled apps.</string>
+    <string name="corpse_delete_title">Delete orphaned folder?</string>
+    <string name="corpse_delete_body">Permanently remove %1$s (%2$s) from %3$s? This cannot be undone.</string>
+    <string name="corpse_clean_all_title">Clean all orphaned folders?</string>
+    <string name="corpse_clean_all_body">Permanently delete %1$d leftover folders (%2$s)? This cannot be undone.</string>
+
+    <!-- SystemCleaner -->
+    <string name="junk_subtitle_fmt">%1$d items · %2$s</string>
+    <string name="junk_hint_banner">Connect Shizuku or pick a folder to scan temp files, logs, .thumbnails, empty folders, and old APKs.</string>
+    <string name="junk_all_count_fmt">All (%1$d)</string>
+    <string name="junk_caution_note">APKs and backups are unchecked by default — review before deleting.</string>
+    <string name="junk_select_safe">Select safe</string>
+    <string name="junk_clean_selected">Clean Selected</string>
+    <string name="junk_clean_selected_fmt">Clean (%1$d · %2$s)</string>
+    <string name="junk_empty_title">No superfluous files found</string>
+    <string name="junk_empty_subtitle">Run a scan after connecting Shizuku or selecting a storage folder.</string>
+    <string name="junk_label_empty">Empty</string>
+    <string name="junk_delete_title">Delete item?</string>
+    <string name="junk_delete_body">Permanently remove \"%1$s\" (%2$s)? This cannot be undone.</string>
+    <string name="junk_clean_selected_title">Clean %1$d selected item(s)?</string>
+    <string name="junk_clean_selected_body">This will permanently remove %1$d checked items totaling %2$s. This cannot be undone.</string>
+    <string name="action_delete_selected">Delete Selected</string>
+
+    <!-- AppCleaner -->
+    <string name="app_cleaner_subtitle_fmt">%1$d apps · %2$s cache</string>
+    <string name="app_cleaner_banner">App cache sizes require Shizuku (recommended for one-tap Trim All) or Android Usage Access.</string>
+    <string name="app_cleaner_summary_fmt">%1$s cache (per-app clears ext. only)</string>
+    <string name="app_cleaner_trim_all">Trim All</string>
+    <string name="app_cleaner_empty_title">No expendable app caches found</string>
+    <string name="app_cleaner_empty_tidy">All scanned apps look tidy.</string>
+    <string name="app_cleaner_empty_perm">Connect Shizuku or grant Usage Access first.</string>
+    <string name="app_cleaner_ext_fmt">%1$s · %2$s ext.</string>
+    <string name="app_cleaner_internal_only_fmt">%1$s · internal only</string>
+    <string name="cd_clear_external_cache">Clear external cache</string>
+    <string name="cd_app_info">App info</string>
+
+    <!-- Deduplicator -->
+    <string name="dedup_subtitle_fmt">%1$d groups · %2$s reclaimable</string>
+    <string name="dedup_hashing_fmt">Hashing %1$d / %2$d files…</string>
+    <string name="dedup_grouping">Grouping files by size…</string>
+    <string name="dedup_banner">Pick a folder or drive first. Deduplicator uses fast 3-pass size + SHA-256 matching to find exact duplicates.</string>
+    <string name="dedup_empty_title">No duplicate files found</string>
+    <string name="dedup_empty_clean">Every file in your scanned folder has unique content.</string>
+    <string name="dedup_empty_pick">Scan a folder or drive to search for duplicate data.</string>
+    <string name="dedup_group_copies_fmt">%1$d copies · %2$s each</string>
+    <string name="dedup_group_save_fmt">Save %1$s</string>
+    <string name="dedup_delete_single_title">Delete duplicate file?</string>
+    <string name="dedup_delete_single_body">Permanently remove \"%1$s\" (%2$s)? Your kept copy will remain untouched.</string>
+    <string name="dedup_delete_all_label">Delete all duplicates</string>
+    <string name="dedup_summary_fmt">%1$d non-kept copies · %2$s</string>
+    <string name="dedup_delete_all_title">Delete %1$d duplicate file(s)?</string>
+    <string name="dedup_delete_all_body">This will permanently remove %1$d non-kept duplicate copies and reclaim %2$s. One kept copy in each group will remain untouched.</string>
+    <string name="cd_delete_duplicate">Delete duplicate</string>
+
+    <!-- AppControl -->
+    <string name="app_control_subtitle_fmt">%1$d apps · %2$s</string>
+    <string name="search_apps_hint">Search apps…</string>
+    <string name="app_control_user_apps_fmt">User apps (%1$d)</string>
+    <string name="app_control_include_system_fmt">Include system (%1$d)</string>
+    <string name="app_control_cache_fmt">%1$s cache</string>
+    <string name="app_stat_code">App size</string>
+    <string name="app_stat_data">App data</string>
+    <string name="app_stat_cache">Cache</string>
+    <string name="app_stat_total">Total</string>
+    <string name="app_stat_updated">Updated</string>
+    <string name="action_launch">Launch</string>
+    <string name="action_app_info">App Info</string>
+    <string name="action_force_stop">Force Stop</string>
+    <string name="action_clear_cache">Clear Cache</string>
+    <string name="action_uninstall">Uninstall</string>
+    <string name="app_uninstall_title">Uninstall %1$s?</string>
+    <string name="app_uninstall_body">This will uninstall %1$s immediately via Shizuku and remove its app data. This cannot be undone.</string>
+    <string name="app_control_visibility_note">Android 11+ may hide some non-launcher apps (services, plugins) without Shizuku. Connect Shizuku for the full list and exact sizes.</string>
+    <string name="junk_capped_banner">Scan capped: %1$s. Connect Shizuku or clean existing items and rescan to see the rest.</string>
+    <string name="dedup_skipped_banner">%1$d file(s) could not be read and were skipped during duplicate checking.</string>
+    <string name="dedup_skipped_shizuku_banner">%1$d file(s) could not be read (%2$d via Shizuku paths, which cannot be hashed directly). Pick a folder via storage picker or grant All Files Access to hash them.</string>
+
+    <!-- Storage Content Drill-Down -->
+    <string name="storage_content_directory">Directory</string>
+    <string name="storage_content_items_fmt">%1$s (%2$d items)</string>
+    <string name="storage_content_item_count_fmt">%1$d items</string>
+    <string name="storage_content_one_item">1 item</string>
+    <string name="storage_content_system_note">Android restricts third-party access to system partitions and other users\' data. Tap to open System Storage settings.</string>
+    <string name="storage_content_show_hidden">Hidden files</string>
+    <string name="storage_content_sort_items">Most items</string>
+    <string name="storage_content_no_scan_title">Scan your storage to browse files</string>
+    <string name="storage_content_no_scan_subtitle">Run a whole-phone scan to browse every folder, hidden directory, and file sorted by size.</string>
+    <string name="storage_content_empty_folder_title">No items in this folder</string>
+    <string name="storage_content_empty_folder_subtitle">This directory is empty or contains only hidden items that are currently filtered out.</string>
+    <string name="storage_content_browse_hint">Explore</string>
+    <string name="storage_content_app_ratio_fmt">App %1$s · Data %2$s · Cache %3$s</string>
+
+    <!-- Quick Filters (Size & Age) -->
+    <string name="filter_over_1gb">&gt; 1 GB</string>
+    <string name="filter_older_6m">Older than 6m</string>
+    <string name="filter_older_1y">Older than 1 yr</string>
+
+    <!-- Folders Multi-Select Batch Actions -->
+    <string name="folders_batch_delete_title">Delete %1$d selected item(s)?</string>
+    <string name="folders_batch_delete_body">Permanently remove %1$d file(s) and %2$d folder(s) totaling %3$s? This cannot be undone.</string>
+    <string name="folders_batch_delete_folders_only">%1$d folder(s) will be permanently removed.</string>
+
+    <!-- Deduplicator Smart Rules & Side-by-Side Compare -->
+    <string name="dedup_rule_keep_newest">Keep newest</string>
+    <string name="dedup_rule_keep_oldest">Keep oldest</string>
+    <string name="dedup_rule_prefer_dcim">Prefer DCIM</string>
+    <string name="dedup_compare">Compare</string>
+    <string name="dedup_compare_title">Compare duplicates</string>
+    <string name="dedup_keep_this">Keep this</string>
+    <string name="dedup_kept_badge">Kept</string>
+    <string name="dedup_copy_label_fmt">Copy %1$d</string>
+
+    <!-- Quick Scan Dashboard -->
+    <string name="quick_scan_action">Quick Scan</string>
+    <string name="quick_scan_running">Scanning…</string>
+    <string name="quick_scan_done_hint">All tools refreshed</string>
+    <string name="quick_scan_status_running">Running checks…</string>
+
+    <!-- Storage Growth History & Scan Delta -->
+    <string name="growth_title">Storage growth</string>
+    <string name="growth_7d">7 days</string>
+    <string name="growth_30d">30 days</string>
+    <string name="growth_no_change">No change</string>
+    <string name="growth_empty_hint">Keep scanning over time to track 7-day and 30-day growth trends and top changing apps.</string>
+    <string name="growth_top_changes">Top changes</string>
+    <string name="growth_baseline_fmt">Since %1$s</string>
+    <string name="growth_points_fmt">%1$d snapshots</string>
+    <string name="scan_delta_fmt">%1$s since last scan</string>
+    <string name="scan_delta_files_fmt">%1$s · %2$s files since last scan</string>
+    <string name="scan_delta_unchanged">Unchanged since last scan</string>
+    <string name="growth_chart_a11y">Storage usage trend chart</string>
+
+    <!-- Export Report -->
+    <string name="action_export_report">Export report</string>
+    <string name="action_export_csv">Export CSV</string>
+    <string name="action_export_json">Export JSON</string>
+
+    <!-- Treemap Dock Hint -->
+    <string name="treemap_dock_idle_title">Tap any block to inspect</string>
+    <string name="treemap_dock_top_fmt">Largest: %1$s (%2$s)</string>
 </resources>

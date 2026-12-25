@@ -6,4 +6,7 @@
     <root-path
         name="storage_root"
         path="storage/" />
+    <cache-path
+        name="reports"
+        path="reports/" />
 </paths>

@@ -116,12 +116,16 @@ data class StorageScanResult(
     val scannedAtMillis: Long,
     val folders: Map<String, FolderNode>,
     val files: List<FileEntry>,
-    val filesById: Map<String, FileEntry>,
     val categorySummaries: List<CategorySummary>,
     val largestFileSize: Long,
     val insight: StorageInsight?,
     val skippedCount: Int = 0,
-)
+) {
+    /** Lazily indexed lookup table to avoid holding a duplicate HashMap during/after scans. */
+    val filesById: Map<String, FileEntry> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        files.associateBy { it.id }
+    }
+}
 
 data class ScanProgress(
     val sourceName: String,

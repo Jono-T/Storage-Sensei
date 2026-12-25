@@ -1,9 +1,11 @@
 package com.example.ui.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,9 +16,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Share
@@ -27,6 +33,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -35,9 +42,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +61,7 @@ import com.example.data.FormatUtils
 import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataLarge
 import com.example.ui.theme.MonoDataSmall
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,6 +90,7 @@ fun FileInspectorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
@@ -127,7 +141,12 @@ fun FileInspectorSheet(
                 border = BorderStroke(1.dp, palette.hairline),
             ) {
                 Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
-                    DetailRow(stringResource(R.string.label_exact_bytes), FormatUtils.formatExactBytes(file.sizeBytes), mono = true)
+                    DetailRow(
+                        label = stringResource(R.string.label_exact_bytes),
+                        value = FormatUtils.formatExactBytes(file.sizeBytes),
+                        mono = true,
+                        copyable = true,
+                    )
                     HorizontalDivider(color = palette.hairline)
                     DetailRow(stringResource(R.string.label_share_of_parent), FormatUtils.formatPercent(parentShare), mono = true)
                     HorizontalDivider(color = palette.hairline)
@@ -135,9 +154,19 @@ fun FileInspectorSheet(
                     HorizontalDivider(color = palette.hairline)
                     DetailRow(stringResource(R.string.label_modified), FormatUtils.formatDate(file.lastModified), mono = false)
                     HorizontalDivider(color = palette.hairline)
-                    DetailRow(stringResource(R.string.label_mime_type), file.mimeType, mono = true)
+                    DetailRow(
+                        label = stringResource(R.string.label_mime_type),
+                        value = file.mimeType,
+                        mono = true,
+                        copyable = file.mimeType.isNotBlank(),
+                    )
                     HorizontalDivider(color = palette.hairline)
-                    DetailRow(stringResource(R.string.label_location), file.relativePath, mono = true)
+                    DetailRow(
+                        label = stringResource(R.string.label_location),
+                        value = file.relativePath,
+                        mono = true,
+                        copyable = file.relativePath.isNotBlank(),
+                    )
                 }
             }
 
@@ -237,19 +266,30 @@ private fun DetailRow(
     label: String,
     value: String,
     mono: Boolean,
+    copyable: Boolean = false,
 ) {
+    val context = LocalContext.current
+    var copied by remember(value) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 10.dp),
+            .padding(vertical = if (copyable) 2.dp else 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.Top,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(108.dp),
+            modifier = Modifier.width(100.dp),
         )
         Text(
             text = value,
@@ -257,6 +297,26 @@ private fun DetailRow(
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1f),
         )
+        if (copyable) {
+            val copiedMsg = stringResource(R.string.copied_to_clipboard, label)
+            val copyCd = stringResource(R.string.action_copy_value, label)
+            IconButton(
+                onClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    clipboard?.setPrimaryClip(ClipData.newPlainText(label, value))
+                    copied = true
+                    Toast.makeText(context, copiedMsg, Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.testTag("copy_${label.lowercase().replace(' ', '_')}"),
+            ) {
+                Icon(
+                    imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    contentDescription = if (copied) stringResource(R.string.label_copied) else copyCd,
+                    tint = if (copied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
     }
 }
 

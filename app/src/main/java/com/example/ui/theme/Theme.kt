@@ -37,6 +37,10 @@ data class SenseiPalette(
     val other: Color,
     val folder: Color,
     val treemapGap: Color,
+    val heatLow: Color,
+    val heatMid: Color,
+    val heatHigh: Color,
+    val heatMax: Color,
 ) {
     fun colorFor(category: FileCategory): Color = when (category) {
         FileCategory.VIDEOS -> videos
@@ -64,6 +68,10 @@ private val DarkSenseiPalette = SenseiPalette(
     other = CatOtherDark,
     folder = CatFolderDark,
     treemapGap = ObsidianBg,
+    heatLow = HeatLowDark,
+    heatMid = HeatMidDark,
+    heatHigh = HeatHighDark,
+    heatMax = HeatMaxDark,
 )
 
 private val LightSenseiPalette = SenseiPalette(
@@ -81,6 +89,10 @@ private val LightSenseiPalette = SenseiPalette(
     other = CatOtherLight,
     folder = CatFolderLight,
     treemapGap = PorcelainBg,
+    heatLow = HeatLowLight,
+    heatMid = HeatMidLight,
+    heatHigh = HeatHighLight,
+    heatMax = HeatMaxLight,
 )
 
 val LocalSenseiPalette = staticCompositionLocalOf { DarkSenseiPalette }

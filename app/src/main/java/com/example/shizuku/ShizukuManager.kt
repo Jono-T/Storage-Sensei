@@ -59,14 +59,38 @@ object ShizukuManager {
 
     private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
     private const val REQUEST_CODE_SHIZUKU = 4107
+    private const val DISK_STATS_CACHE_TTL_MS = 25_000L
+
+    private val APP_SIZE_REGEX = Regex("""^App Size:\s*(\d+)""", RegexOption.MULTILINE)
+    private val APP_DATA_SIZE_REGEX = Regex("""^App Data Size:\s*(\d+)""", RegexOption.MULTILINE)
+    private val APP_CACHE_SIZE_REGEX = Regex("""^App Cache Size:\s*(\d+)""", RegexOption.MULTILINE)
+    private val PHOTOS_SIZE_REGEX = Regex("""^Photos Size:\s*(\d+)""", RegexOption.MULTILINE)
+    private val VIDEOS_SIZE_REGEX = Regex("""^Videos Size:\s*(\d+)""", RegexOption.MULTILINE)
+    private val AUDIO_SIZE_REGEX = Regex("""^Audio Size:\s*(\d+)""", RegexOption.MULTILINE)
+    private val DOWNLOADS_SIZE_REGEX = Regex("""^Downloads Size:\s*(\d+)""", RegexOption.MULTILINE)
+    private val SYSTEM_SIZE_REGEX = Regex("""^System Size:\s*(\d+)""", RegexOption.MULTILINE)
+    private val OTHER_SIZE_REGEX = Regex("""^Other Size:\s*(\d+)""", RegexOption.MULTILINE)
+    private val PKG_NAMES_REGEX = Regex("""^Package Names:\s*\[([^\]]*)\]""", RegexOption.MULTILINE)
+    private val PKG_APP_SIZES_REGEX = Regex("""^App Sizes:\s*\[([^\]]*)\]""", RegexOption.MULTILINE)
+    private val PKG_DATA_SIZES_REGEX = Regex("""^App Data Sizes:\s*\[([^\]]*)\]""", RegexOption.MULTILINE)
+    private val PKG_CACHE_SIZES_REGEX = Regex("""^Cache Sizes:\s*\[([^\]]*)\]""", RegexOption.MULTILINE)
 
     private val _status = MutableStateFlow(ShizukuStatus())
     val status: StateFlow<ShizukuStatus> = _status.asStateFlow()
 
     @Volatile
     private var shellService: IShellService? = null
+    @Volatile
+    private var cachedDiskStats: DiskStatsBreakdown? = null
+    @Volatile
+    private var cachedDiskStatsAtMs: Long = 0L
     private var listenersRegistered = false
     private var appContext: Context? = null
+
+    fun invalidateDiskStatsCache() {
+        cachedDiskStats = null
+        cachedDiskStatsAtMs = 0L
+    }
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         refreshStatus()
@@ -74,6 +98,7 @@ object ShizukuManager {
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         shellService = null
+        invalidateDiskStatsCache()
         refreshStatus()
     }
 
@@ -233,11 +258,6 @@ object ShizukuManager {
         }
     }
 
-    suspend fun exec(command: String): String? = withContext(Dispatchers.IO) {
-        val svc = shellService ?: return@withContext null
-        runCatching { svc.execCommand(command) }.getOrNull()
-    }
-
     data class ChunkedScanOutcome(
         val ok: Boolean,
         val error: String? = null,
@@ -280,7 +300,7 @@ object ShizukuManager {
                 if (chunk == null) {
                     return@withContext ChunkedScanOutcome(false, "Shizuku returned empty binder response.")
                 }
-                if (chunk == "__EOF__") break
+                if (chunk == ShizukuWireCodec.EOF_MARKER) break
                 if (chunk.isNotEmpty()) {
                     val keepGoing = onChunk(chunk)
                     if (!keepGoing) break
@@ -294,21 +314,69 @@ object ShizukuManager {
 
     suspend fun deletePath(path: String): Boolean = withContext(Dispatchers.IO) {
         val svc = shellService ?: return@withContext false
-        runCatching { svc.deletePath(path) }.getOrDefault(false)
+        val ok = runCatching { svc.deletePath(path) }.getOrDefault(false)
+        if (ok) invalidateDiskStatsCache()
+        ok
     }
 
     suspend fun deleteEmptyDirectory(path: String): Boolean = withContext(Dispatchers.IO) {
         val svc = shellService ?: return@withContext false
-        runCatching { svc.deleteEmptyDirectory(path) }.getOrDefault(false)
+        val ok = runCatching { svc.deleteEmptyDirectory(path) }.getOrDefault(false)
+        if (ok) invalidateDiskStatsCache()
+        ok
+    }
+
+    suspend fun getDirectorySizeBytes(path: String): Long = withContext(Dispatchers.IO) {
+        val svc = shellService ?: return@withContext -1L
+        runCatching { svc.getDirectorySizeBytes(path) }.getOrDefault(-1L)
+    }
+
+    /**
+     * Lists direct child directories with native recursive byte counts: (name, absolutePath, bytes).
+     * Returns null if Shizuku fails or output was truncated.
+     */
+    suspend fun listSubdirectorySizes(parentPath: String): List<Triple<String, String, Long>>? =
+        withContext(Dispatchers.IO) {
+            val svc = shellService ?: return@withContext null
+            val raw = runCatching { svc.listSubdirectorySizes(parentPath) }.getOrNull() ?: return@withContext null
+            if (raw.startsWith(ShizukuWireCodec.ERROR_PREFIX)) return@withContext null
+            if (raw.isBlank()) return@withContext emptyList()
+            val out = mutableListOf<Triple<String, String, Long>>()
+            for (line in raw.lineSequence()) {
+                if (line.isBlank()) continue
+                if (line == ShizukuWireCodec.TRUNCATED_MARKER) continue
+                val parts = ShizukuWireCodec.decodeRecord(line, 3) ?: continue
+                val size = parts[2].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                out.add(Triple(parts[0], parts[1], size))
+            }
+            out
+        }
+
+    suspend fun listExternalCacheSizes(): Map<String, Long>? = withContext(Dispatchers.IO) {
+        val svc = shellService ?: return@withContext null
+        val raw = runCatching { svc.listExternalCacheSizes() }.getOrNull() ?: return@withContext null
+        if (raw.startsWith(ShizukuWireCodec.ERROR_PREFIX)) return@withContext null
+        if (raw.isBlank()) return@withContext emptyMap()
+        val map = HashMap<String, Long>()
+        for (line in raw.lineSequence()) {
+            if (line.isBlank() || line == ShizukuWireCodec.TRUNCATED_MARKER) continue
+            val parts = ShizukuWireCodec.decodeRecord(line, 2) ?: continue
+            val bytes = parts[1].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            if (bytes > 0L) map[parts[0]] = bytes
+        }
+        map
     }
 
     suspend fun listInstalledPackageSet(): Set<String>? = withContext(Dispatchers.IO) {
-        val out = exec("pm list packages")
+        val svc = shellService ?: return@withContext null
+        val out = runCatching { svc.listPackages() }.getOrNull()
         parseInstalledPackages(out)
     }
 
     internal fun parseInstalledPackages(raw: String?): Set<String>? {
-        if (raw.isNullOrBlank() || raw.trimStart().startsWith("ERR:")) return null
+        if (raw.isNullOrBlank()) return null
+        if (raw.trimStart().startsWith(ShizukuWireCodec.ERROR_PREFIX)) return null
+        if (raw.contains(ShizukuWireCodec.TRUNCATED_MARKER)) return null
         val packages = raw.lineSequence()
             .mapNotNull { line ->
                 val trimmed = line.trim()
@@ -319,51 +387,65 @@ object ShizukuManager {
         return packages.ifEmpty { null }
     }
 
-    suspend fun fetchDiskStats(): DiskStatsBreakdown? = withContext(Dispatchers.IO) {
-        val raw = exec("dumpsys diskstats") ?: return@withContext null
-        if (raw.isBlank() || raw.startsWith("ERR:")) return@withContext null
-        parseDiskStats(raw)
+    suspend fun fetchDiskStats(forceRefresh: Boolean = false): DiskStatsBreakdown? = withContext(Dispatchers.IO) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!forceRefresh) {
+            val cached = cachedDiskStats
+            if (cached != null && now - cachedDiskStatsAtMs in 0..DISK_STATS_CACHE_TTL_MS) {
+                return@withContext cached
+            }
+        }
+        val svc = shellService ?: return@withContext null
+        val raw = runCatching { svc.getDiskStats() }.getOrNull() ?: return@withContext null
+        if (raw.isBlank() ||
+            raw.startsWith(ShizukuWireCodec.ERROR_PREFIX) ||
+            raw.contains(ShizukuWireCodec.TRUNCATED_MARKER)
+        ) {
+            return@withContext null
+        }
+        val parsed = parseDiskStats(raw)
+        cachedDiskStats = parsed
+        cachedDiskStatsAtMs = now
+        parsed
     }
 
     suspend fun clearAppCacheViaShell(packageName: String): Boolean = withContext(Dispatchers.IO) {
-        val safePkg = packageName.replace(Regex("[^a-zA-Z0-9._]"), "")
-        if (safePkg.isBlank()) return@withContext false
-        val extCache = "/storage/emulated/0/Android/data/$safePkg/cache"
-        val res = exec("rm -rf '$extCache'/* 2>/dev/null; echo OK")
-        res?.contains("OK") == true
+        if (!ShizukuWireCodec.isValidPackageName(packageName)) return@withContext false
+        val svc = shellService ?: return@withContext false
+        val ok = runCatching { svc.clearExternalAppCache(packageName) }.getOrDefault(false)
+        if (ok) invalidateDiskStatsCache()
+        ok
     }
 
     suspend fun trimAllCaches(targetBytes: Long = 100_000_000_000L): Boolean = withContext(Dispatchers.IO) {
-        val res = exec("pm trim-caches $targetBytes 2>&1; echo DONE")
-        res?.contains("DONE") == true
+        val svc = shellService ?: return@withContext false
+        val ok = runCatching { svc.trimCaches(targetBytes) }.getOrDefault(false)
+        if (ok) invalidateDiskStatsCache()
+        ok
     }
 
     suspend fun forceStopPackage(packageName: String): Boolean = withContext(Dispatchers.IO) {
-        val safePkg = packageName.replace(Regex("[^a-zA-Z0-9._]"), "")
-        if (safePkg.isBlank()) return@withContext false
-        exec("am force-stop '$safePkg'") != null
+        if (!ShizukuWireCodec.isValidPackageName(packageName)) return@withContext false
+        val svc = shellService ?: return@withContext false
+        runCatching { svc.forceStopPackage(packageName) }.getOrDefault(false)
     }
 
     suspend fun uninstallPackage(packageName: String): Boolean = withContext(Dispatchers.IO) {
-        val safePkg = packageName.replace(Regex("[^a-zA-Z0-9._]"), "")
-        if (safePkg.isBlank()) return@withContext false
-        val res = exec("pm uninstall '$safePkg'")
-        res?.contains("Success", ignoreCase = true) == true
+        if (!ShizukuWireCodec.isValidPackageName(packageName)) return@withContext false
+        val svc = shellService ?: return@withContext false
+        val ok = runCatching { svc.uninstallPackage(packageName) }.getOrDefault(false)
+        if (ok) invalidateDiskStatsCache()
+        ok
     }
-
-    fun shellQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
 
     /**
      * Parses Android's `dumpsys diskstats` output into structured byte totals and per-app maps.
      */
     internal fun parseDiskStats(raw: String): DiskStatsBreakdown {
-        fun extractLong(label: String): Long {
-            val regex = Regex("""^${Regex.escape(label)}:\s*(\d+)""", RegexOption.MULTILINE)
-            return regex.find(raw)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-        }
+        fun extractLong(regex: Regex): Long =
+            regex.find(raw)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
 
-        fun extractStringList(label: String): List<String> {
-            val regex = Regex("""^${Regex.escape(label)}:\s*\[([^\]]*)\]""", RegexOption.MULTILINE)
+        fun extractStringList(regex: Regex): List<String> {
             val body = regex.find(raw)?.groupValues?.getOrNull(1) ?: return emptyList()
             if (body.isBlank()) return emptyList()
             return body.split(',')
@@ -371,18 +453,17 @@ object ShizukuManager {
                 .filter { it.isNotBlank() }
         }
 
-        fun extractLongList(label: String): List<Long> {
-            val regex = Regex("""^${Regex.escape(label)}:\s*\[([^\]]*)\]""", RegexOption.MULTILINE)
+        fun extractLongList(regex: Regex): List<Long?> {
             val body = regex.find(raw)?.groupValues?.getOrNull(1) ?: return emptyList()
             if (body.isBlank()) return emptyList()
             return body.split(',')
-                .mapNotNull { it.trim().toLongOrNull() }
+                .map { it.trim().toLongOrNull() }
         }
 
-        val pkgs = extractStringList("Package Names")
-        val appSizes = extractLongList("App Sizes")
-        val dataSizes = extractLongList("App Data Sizes")
-        val cacheSizes = extractLongList("Cache Sizes")
+        val pkgs = extractStringList(PKG_NAMES_REGEX)
+        val appSizes = extractLongList(PKG_APP_SIZES_REGEX)
+        val dataSizes = extractLongList(PKG_DATA_SIZES_REGEX)
+        val cacheSizes = extractLongList(PKG_CACHE_SIZES_REGEX)
 
         val pkgAppMap = HashMap<String, Long>(pkgs.size)
         val pkgDataMap = HashMap<String, Long>(pkgs.size)
@@ -395,15 +476,15 @@ object ShizukuManager {
         }
 
         return DiskStatsBreakdown(
-            appSizeBytes = extractLong("App Size"),
-            appDataBytes = extractLong("App Data Size"),
-            appCacheBytes = extractLong("App Cache Size"),
-            photosBytes = extractLong("Photos Size"),
-            videosBytes = extractLong("Videos Size"),
-            audioBytes = extractLong("Audio Size"),
-            downloadsBytes = extractLong("Downloads Size"),
-            systemBytes = extractLong("System Size"),
-            otherBytes = extractLong("Other Size"),
+            appSizeBytes = extractLong(APP_SIZE_REGEX),
+            appDataBytes = extractLong(APP_DATA_SIZE_REGEX),
+            appCacheBytes = extractLong(APP_CACHE_SIZE_REGEX),
+            photosBytes = extractLong(PHOTOS_SIZE_REGEX),
+            videosBytes = extractLong(VIDEOS_SIZE_REGEX),
+            audioBytes = extractLong(AUDIO_SIZE_REGEX),
+            downloadsBytes = extractLong(DOWNLOADS_SIZE_REGEX),
+            systemBytes = extractLong(SYSTEM_SIZE_REGEX),
+            otherBytes = extractLong(OTHER_SIZE_REGEX),
             packageNames = pkgs,
             packageAppSizes = pkgAppMap,
             packageDataSizes = pkgDataMap,
