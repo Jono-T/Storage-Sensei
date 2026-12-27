@@ -28,16 +28,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.rounded.Sort
-import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.FolderOff
-import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
@@ -84,6 +76,7 @@ import com.example.ui.components.SegmentedCategoryBar
 import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataMedium
 import com.example.ui.theme.MonoDataSmall
+import com.example.ui.components.SenseiIcons
 
 @Composable
 fun FoldersScreen(
@@ -206,7 +199,7 @@ fun FoldersScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Sort,
+                            imageVector = SenseiIcons.Sort,
                             contentDescription = stringResource(R.string.action_sort),
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp),
@@ -260,7 +253,7 @@ fun FoldersScreen(
                     onClick = { onToggleFlatMode(false) },
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Rounded.AccountTree,
+                            imageVector = SenseiIcons.AccountTree,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
                         )
@@ -274,7 +267,7 @@ fun FoldersScreen(
                     onClick = { onToggleFlatMode(true) },
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Rounded.Layers,
+                            imageVector = SenseiIcons.Layers,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
                         )
@@ -290,7 +283,7 @@ fun FoldersScreen(
                     modifier = Modifier.testTag("folders_select_mode_button"),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.CheckBox,
+                        imageVector = SenseiIcons.CheckBox,
                         contentDescription = stringResource(R.string.action_select),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(19.dp),
@@ -381,7 +374,7 @@ fun FoldersScreen(
                             modifier = Modifier.testTag("folders_batch_delete_button"),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
+                                imageVector = SenseiIcons.DeleteOutline,
                                 contentDescription = stringResource(R.string.action_delete_file),
                                 tint = if (canDeleteSelection) {
                                     MaterialTheme.colorScheme.error
@@ -427,7 +420,7 @@ fun FoldersScreen(
 
         if (foldersToShow.isEmpty() && directFiles.isEmpty()) {
             EmptyFilterState(
-                icon = Icons.Rounded.FolderOff,
+                icon = SenseiIcons.FolderOff,
                 title = stringResource(R.string.empty_folder_title),
                 subtitle = stringResource(R.string.empty_folder_subtitle),
             )
@@ -668,7 +661,7 @@ private fun FolderRowItem(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Folder,
+                        imageVector = SenseiIcons.Folder,
                         contentDescription = stringResource(R.string.cd_folder_icon),
                         tint = dominantColor,
                         modifier = Modifier.size(22.dp),
@@ -723,7 +716,7 @@ private fun FolderRowItem(
                     modifier = Modifier.testTag("folder_open_map_${folder.id}"),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.GridView,
+                        imageVector = SenseiIcons.GridView,
                         contentDescription = stringResource(R.string.action_open_in_map),
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(18.dp),

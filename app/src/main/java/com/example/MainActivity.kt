@@ -34,23 +34,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.annotation.DrawableRes
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.GridView
-import androidx.compose.material.icons.outlined.PieChart
-import androidx.compose.material.icons.outlined.SpaceDashboard
-import androidx.compose.material.icons.rounded.CreateNewFolder
-import androidx.compose.material.icons.rounded.DarkMode
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.FileDownload
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.LightMode
-import androidx.compose.material.icons.rounded.Palette
-import androidx.compose.material.icons.rounded.PieChart
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.SpaceDashboard
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -83,6 +69,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -105,6 +92,7 @@ import com.example.ui.components.DeleteFileConfirmDialog
 import com.example.ui.components.FileInspectorSheet
 import com.example.ui.components.OnboardingEmptyView
 import com.example.ui.components.ScanningOverlayBanner
+import com.example.ui.components.SenseiIcons
 import com.example.ui.screens.FilesScreen
 import com.example.ui.screens.FoldersScreen
 import com.example.ui.screens.HomeScreen
@@ -146,17 +134,17 @@ class MainActivity : ComponentActivity() {
 private data class NavDestination(
     val tab: AppTab,
     val labelRes: Int,
-    val selectedIcon: ImageVector,
-    val unselectedIcon: ImageVector,
+    @DrawableRes val selectedIconRes: Int,
+    @DrawableRes val unselectedIconRes: Int,
     val tag: String,
 )
 
 private val navDestinations = listOf(
-    NavDestination(AppTab.HOME, R.string.tab_home, Icons.Rounded.SpaceDashboard, Icons.Outlined.SpaceDashboard, "nav_home"),
-    NavDestination(AppTab.MAP, R.string.tab_map, Icons.Rounded.GridView, Icons.Outlined.GridView, "nav_map"),
-    NavDestination(AppTab.FILES, R.string.tab_files, Icons.Rounded.Description, Icons.Outlined.Description, "nav_files"),
-    NavDestination(AppTab.FOLDERS, R.string.tab_folders, Icons.Rounded.Folder, Icons.Outlined.Folder, "nav_folders"),
-    NavDestination(AppTab.TYPES, R.string.tab_types, Icons.Rounded.PieChart, Icons.Outlined.PieChart, "nav_types"),
+    NavDestination(AppTab.HOME, R.string.tab_home, R.drawable.ic_rounded_space_dashboard, R.drawable.ic_outlined_space_dashboard, "nav_home"),
+    NavDestination(AppTab.MAP, R.string.tab_map, R.drawable.ic_rounded_grid_view, R.drawable.ic_outlined_grid_view, "nav_map"),
+    NavDestination(AppTab.FILES, R.string.tab_files, R.drawable.ic_rounded_description, R.drawable.ic_outlined_description, "nav_files"),
+    NavDestination(AppTab.FOLDERS, R.string.tab_folders, R.drawable.ic_rounded_folder, R.drawable.ic_outlined_folder, "nav_folders"),
+    NavDestination(AppTab.TYPES, R.string.tab_types, R.drawable.ic_rounded_pie_chart, R.drawable.ic_outlined_pie_chart, "nav_types"),
 )
 
 @Composable
@@ -393,7 +381,9 @@ private fun StorageSenseiApp(
                                 onClick = { viewModel.selectTab(dest.tab) },
                                 icon = {
                                     Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                        imageVector = ImageVector.vectorResource(
+                                            if (selected) dest.selectedIconRes else dest.unselectedIconRes
+                                        ),
                                         contentDescription = stringResource(dest.labelRes),
                                     )
                                 },
@@ -436,7 +426,9 @@ private fun StorageSenseiApp(
                                 onClick = { viewModel.selectTab(dest.tab) },
                                 icon = {
                                     Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                        imageVector = ImageVector.vectorResource(
+                                            if (selected) dest.selectedIconRes else dest.unselectedIconRes
+                                        ),
                                         contentDescription = stringResource(dest.labelRes),
                                     )
                                 },
@@ -841,7 +833,7 @@ private fun TopHeaderBar(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.GridView,
+                    imageVector = SenseiIcons.GridView,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(20.dp),
@@ -882,7 +874,7 @@ private fun TopHeaderBar(
                         modifier = Modifier.testTag("header_export_button"),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.FileDownload,
+                            imageVector = SenseiIcons.FileDownload,
                             contentDescription = stringResource(R.string.action_export_report),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -929,7 +921,7 @@ private fun TopHeaderBar(
                 modifier = Modifier.testTag("header_add_folder_button"),
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.CreateNewFolder,
+                    imageVector = SenseiIcons.CreateNewFolder,
                     contentDescription = stringResource(R.string.action_scan_folder),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -940,7 +932,7 @@ private fun TopHeaderBar(
                     modifier = Modifier.testTag("header_material_you_toggle"),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Palette,
+                        imageVector = SenseiIcons.Palette,
                         contentDescription = stringResource(R.string.action_toggle_material_you),
                         tint = if (isDynamicColor) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -951,7 +943,7 @@ private fun TopHeaderBar(
                 modifier = Modifier.testTag("header_theme_toggle"),
             ) {
                 Icon(
-                    imageVector = if (isDarkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                    imageVector = if (isDarkTheme) SenseiIcons.LightMode else SenseiIcons.DarkMode,
                     contentDescription = stringResource(R.string.action_toggle_theme),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

@@ -20,11 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -185,7 +181,7 @@ fun FileInspectorSheet(
                     shape = RoundedCornerShape(12.dp),
                 ) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                        imageVector = SenseiIcons.OpenInNew,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
                     )
@@ -227,7 +223,7 @@ fun FileInspectorSheet(
                     border = BorderStroke(1.dp, palette.hairline),
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.FolderOpen,
+                        imageVector = SenseiIcons.FolderOpen,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp),
                     )
@@ -248,7 +244,7 @@ fun FileInspectorSheet(
                         ),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
+                            imageVector = SenseiIcons.DeleteOutline,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp),
                         )
@@ -310,7 +306,7 @@ private fun DetailRow(
                 modifier = Modifier.testTag("copy_${label.lowercase().replace(' ', '_')}"),
             ) {
                 Icon(
-                    imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    imageVector = if (copied) Icons.Rounded.Check else SenseiIcons.ContentCopy,
                     contentDescription = if (copied) stringResource(R.string.label_copied) else copyCd,
                     tint = if (copied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(16.dp),

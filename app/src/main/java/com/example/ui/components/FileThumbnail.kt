@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
@@ -44,6 +43,7 @@ import coil.ImageLoader
 import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
 import coil.decode.VideoFrameDecoder
+import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.ImageRequest
 import coil.request.videoFrameMillis
@@ -55,21 +55,30 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Lightweight shared ImageLoader with capped memory cache (12%) and VideoFrameDecoder.
+ * Lightweight shared ImageLoader with capped memory cache (8%), disk cache (24 MB), and VideoFrameDecoder.
  */
 object SenseiImageLoader {
+    private const val MAX_DISK_CACHE_BYTES = 24L * 1024L * 1024L
+
     @Volatile
     private var instance: ImageLoader? = null
 
     fun get(context: Context): ImageLoader {
+        val appContext = context.applicationContext
         return instance ?: synchronized(this) {
-            instance ?: ImageLoader.Builder(context.applicationContext)
+            instance ?: ImageLoader.Builder(appContext)
                 .components {
                     add(VideoFrameDecoder.Factory())
                 }
                 .memoryCache {
-                    MemoryCache.Builder(context.applicationContext)
-                        .maxSizePercent(0.12)
+                    MemoryCache.Builder(appContext)
+                        .maxSizePercent(0.08)
+                        .build()
+                }
+                .diskCache {
+                    DiskCache.Builder()
+                        .directory(appContext.cacheDir.resolve("coil_cache"))
+                        .maxSizeBytes(MAX_DISK_CACHE_BYTES)
                         .build()
                 }
                 .crossfade(false)
@@ -245,7 +254,7 @@ fun AppIconThumbnail(
             )
         } else {
             Icon(
-                imageVector = Icons.Rounded.Android,
+                imageVector = SenseiIcons.Android,
                 contentDescription = packageName,
                 tint = palette.apps,
                 modifier = Modifier.size(size * 0.52f),

@@ -15,10 +15,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoDelete
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -46,6 +42,7 @@ import com.example.ui.components.EmptyFilterState
 import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataMedium
 import com.example.ui.theme.MonoDataSmall
+import com.example.ui.components.SenseiIcons
 
 @Composable
 fun CorpseFinderScreen(
@@ -119,7 +116,7 @@ fun CorpseFinderScreen(
 
         if (items.isEmpty() && !isScanning) {
             EmptyFilterState(
-                icon = Icons.Rounded.AutoDelete,
+                icon = SenseiIcons.AutoDelete,
                 title = if (shizukuReady) {
                     stringResource(R.string.corpse_empty_title)
                 } else {
@@ -151,7 +148,7 @@ fun CorpseFinderScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                Icons.Rounded.Folder,
+                                SenseiIcons.Folder,
                                 contentDescription = null,
                                 tint = palette.videos,
                                 modifier = Modifier.size(20.dp),
@@ -180,7 +177,7 @@ fun CorpseFinderScreen(
                         )
                         IconButton(onClick = { pendingDelete = corpse }) {
                             Icon(
-                                Icons.Rounded.DeleteOutline,
+                                SenseiIcons.DeleteOutline,
                                 contentDescription = stringResource(R.string.action_delete_file),
                                 tint = MaterialTheme.colorScheme.error,
                             )

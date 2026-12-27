@@ -27,6 +27,10 @@ enum class FolderSortOption(@StringRes val labelRes: Int) {
     SIZE_DESC(R.string.label_largest_first),
     SIZE_ASC(R.string.label_smallest_first),
     NAME_ASC(R.string.label_name_asc),
+    NAME_DESC(R.string.label_name_desc),
+    MODIFIED_DESC(R.string.label_newest_first),
+    MODIFIED_ASC(R.string.label_oldest_first),
+    TYPE(R.string.label_by_type),
     FILES_DESC(R.string.label_most_files),
 }
 

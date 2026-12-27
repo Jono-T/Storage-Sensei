@@ -23,15 +23,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -72,6 +67,7 @@ import com.example.ui.components.AppIconThumbnail
 import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataMedium
 import com.example.ui.theme.MonoDataSmall
+import com.example.ui.components.SenseiIcons
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -174,7 +170,7 @@ fun AppControlScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            Icons.AutoMirrored.Rounded.Sort,
+                            SenseiIcons.Sort,
                             contentDescription = stringResource(R.string.action_sort),
                             tint = MaterialTheme.colorScheme.primary,
                         )
@@ -416,7 +412,7 @@ fun AppDetailBottomSheet(
                         shape = RoundedCornerShape(12.dp),
                     ) {
                         Icon(
-                            Icons.AutoMirrored.Rounded.OpenInNew,
+                            SenseiIcons.OpenInNew,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
                         )
@@ -460,7 +456,7 @@ fun AppDetailBottomSheet(
                         shape = RoundedCornerShape(12.dp),
                     ) {
                         Icon(
-                            Icons.Rounded.StopCircle,
+                            SenseiIcons.StopCircle,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
                         )
@@ -478,7 +474,7 @@ fun AppDetailBottomSheet(
                         shape = RoundedCornerShape(12.dp),
                     ) {
                         Icon(
-                            Icons.Rounded.DeleteSweep,
+                            SenseiIcons.DeleteSweep,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
                         )
@@ -501,7 +497,7 @@ fun AppDetailBottomSheet(
                     ),
                 ) {
                     Icon(
-                        Icons.Rounded.DeleteOutline,
+                        SenseiIcons.DeleteOutline,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
                     )

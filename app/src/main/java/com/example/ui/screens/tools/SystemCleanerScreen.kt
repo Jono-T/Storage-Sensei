@@ -18,10 +18,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CleaningServices
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -53,6 +49,7 @@ import com.example.data.SenseiToolsAnalyzer
 import com.example.ui.components.EmptyFilterState
 import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataSmall
+import com.example.ui.components.SenseiIcons
 
 @Composable
 fun SystemCleanerScreen(
@@ -217,7 +214,7 @@ fun SystemCleanerScreen(
 
         if (filtered.isEmpty() && !isScanning) {
             EmptyFilterState(
-                icon = Icons.Rounded.CleaningServices,
+                icon = SenseiIcons.CleaningServices,
                 title = stringResource(R.string.junk_empty_title),
                 subtitle = stringResource(R.string.junk_empty_subtitle),
             )
@@ -252,9 +249,9 @@ fun SystemCleanerScreen(
                         ) {
                             Icon(
                                 imageVector = if (junk.isDirectory) {
-                                    Icons.Rounded.Folder
+                                    SenseiIcons.Folder
                                 } else {
-                                    Icons.Rounded.CleaningServices
+                                    SenseiIcons.CleaningServices
                                 },
                                 contentDescription = null,
                                 tint = palette.documents,
@@ -288,7 +285,7 @@ fun SystemCleanerScreen(
                         )
                         IconButton(onClick = { pendingDelete = junk }) {
                             Icon(
-                                Icons.Rounded.DeleteOutline,
+                                SenseiIcons.DeleteOutline,
                                 contentDescription = stringResource(R.string.action_delete_file),
                                 tint = MaterialTheme.colorScheme.error,
                             )

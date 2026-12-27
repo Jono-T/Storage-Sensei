@@ -24,28 +24,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Apps
-import androidx.compose.material.icons.rounded.AutoDelete
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.TrendingDown
-import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -101,6 +87,7 @@ import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataLarge
 import com.example.ui.theme.MonoDataMedium
 import com.example.ui.theme.MonoDataSmall
+import com.example.ui.components.SenseiIcons
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -244,7 +231,7 @@ fun HomeScreen(
                             Text(stringResource(R.string.quick_scan_running))
                         } else {
                             Icon(
-                                imageVector = Icons.Rounded.Speed,
+                                imageVector = SenseiIcons.Speed,
                                 contentDescription = null,
                                 modifier = Modifier.size(17.dp),
                             )
@@ -258,7 +245,7 @@ fun HomeScreen(
             // 5. All 5 requested Sensei tools (with inline progress during Quick Scan)
             item(key = "__tool_corpse__") {
                 ToolRowCard(
-                    icon = Icons.Rounded.AutoDelete,
+                    icon = SenseiIcons.AutoDelete,
                     accent = palette.videos,
                     title = stringResource(R.string.tool_corpse_finder),
                     subtitle = stringResource(R.string.tool_corpse_finder_desc),
@@ -270,7 +257,7 @@ fun HomeScreen(
             }
             item(key = "__tool_system__") {
                 ToolRowCard(
-                    icon = Icons.Rounded.CleaningServices,
+                    icon = SenseiIcons.CleaningServices,
                     accent = palette.documents,
                     title = stringResource(R.string.tool_system_cleaner),
                     subtitle = stringResource(R.string.tool_system_cleaner_desc),
@@ -282,7 +269,7 @@ fun HomeScreen(
             }
             item(key = "__tool_app_cleaner__") {
                 ToolRowCard(
-                    icon = Icons.Rounded.DeleteSweep,
+                    icon = SenseiIcons.DeleteSweep,
                     accent = palette.apps,
                     title = stringResource(R.string.tool_app_cleaner),
                     subtitle = stringResource(R.string.tool_app_cleaner_desc),
@@ -294,7 +281,7 @@ fun HomeScreen(
             }
             item(key = "__tool_dedup__") {
                 ToolRowCard(
-                    icon = Icons.Rounded.ContentCopy,
+                    icon = SenseiIcons.ContentCopy,
                     accent = palette.archives,
                     title = stringResource(R.string.tool_deduplicator),
                     subtitle = stringResource(R.string.tool_deduplicator_desc),
@@ -308,7 +295,7 @@ fun HomeScreen(
             }
             item(key = "__tool_app_control__") {
                 ToolRowCard(
-                    icon = Icons.Rounded.Apps,
+                    icon = SenseiIcons.Apps,
                     accent = palette.audio,
                     title = stringResource(R.string.tool_app_control),
                     subtitle = stringResource(R.string.tool_app_control_desc),
@@ -330,11 +317,11 @@ fun HomeScreen(
                     )
                 }
                 item(key = "__volumes_row__") {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        contentPadding = PaddingValues(end = 8.dp),
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(volumes, key = { it.id }) { vol ->
+                        volumes.forEach { vol ->
                             StorageVolumeCard(
                                 volume = vol,
                                 onAnalyzeVolume = { onAnalyzeVolume(vol) },
@@ -479,7 +466,7 @@ private fun ShizukuStatusCard(
                         imageVector = when (status.state) {
                             ShizukuConnectionState.CONNECTED -> Icons.Rounded.CheckCircle
                             ShizukuConnectionState.STOPPED -> Icons.Rounded.Warning
-                            else -> Icons.Rounded.Terminal
+                            else -> SenseiIcons.Terminal
                         },
                         contentDescription = null,
                         tint = accent,
@@ -540,7 +527,7 @@ private fun ShizukuStatusCard(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = Icons.Rounded.Shield,
+                            imageVector = SenseiIcons.Shield,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(15.dp),
@@ -771,7 +758,7 @@ private fun PrimaryStorageCard(
                 HorizontalDivider(color = palette.hairline.copy(alpha = 0.6f))
 
                 StorageContentRow(
-                    icon = Icons.Rounded.Apps,
+                    icon = SenseiIcons.Apps,
                     color = appsColor,
                     title = stringResource(R.string.content_apps),
                     description = stringResource(R.string.content_apps_desc),
@@ -780,7 +767,7 @@ private fun PrimaryStorageCard(
                 )
                 HorizontalDivider(color = palette.hairline.copy(alpha = 0.45f), modifier = Modifier.padding(start = 48.dp))
                 StorageContentRow(
-                    icon = Icons.Rounded.FolderOpen,
+                    icon = SenseiIcons.FolderOpen,
                     color = userColor,
                     title = stringResource(R.string.content_user_files),
                     description = stringResource(R.string.content_user_files_desc),
@@ -789,7 +776,7 @@ private fun PrimaryStorageCard(
                 )
                 HorizontalDivider(color = palette.hairline.copy(alpha = 0.45f), modifier = Modifier.padding(start = 48.dp))
                 StorageContentRow(
-                    icon = Icons.Rounded.Memory,
+                    icon = SenseiIcons.Memory,
                     color = sysColor,
                     title = stringResource(R.string.content_system_data),
                     description = stringResource(R.string.content_system_data_desc),
@@ -807,7 +794,7 @@ private fun PrimaryStorageCard(
                 shape = RoundedCornerShape(12.dp),
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.FolderOpen,
+                    imageVector = SenseiIcons.FolderOpen,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                 )
@@ -954,7 +941,7 @@ private fun GrowthHistoryCard(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            imageVector = if (isShrink) Icons.Rounded.TrendingDown else Icons.Rounded.TrendingUp,
+                            imageVector = if (isShrink) SenseiIcons.TrendingDown else SenseiIcons.TrendingUp,
                             contentDescription = null,
                             tint = accent,
                             modifier = Modifier.size(18.dp),

@@ -33,11 +33,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -90,6 +88,7 @@ import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataLarge
 import com.example.ui.theme.MonoDataMedium
 import com.example.ui.theme.MonoDataSmall
+import com.example.ui.components.SenseiIcons
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -318,7 +317,7 @@ private fun CategoryDetailScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Sort,
+                            imageVector = SenseiIcons.Sort,
                             contentDescription = stringResource(R.string.action_sort),
                             tint = catColor,
                             modifier = Modifier.size(20.dp),
@@ -357,7 +356,7 @@ private fun CategoryDetailScreen(
 
         if (files.isEmpty()) {
             EmptyFilterState(
-                icon = Icons.Rounded.SearchOff,
+                icon = SenseiIcons.SearchOff,
                 title = stringResource(R.string.no_results_title),
                 subtitle = stringResource(R.string.no_results_subtitle),
                 actionLabel = if (searchQuery.isNotBlank()) stringResource(R.string.action_clear_search) else null,

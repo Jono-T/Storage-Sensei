@@ -25,17 +25,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.rounded.Sort
-import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -84,6 +77,7 @@ import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataLarge
 import com.example.ui.theme.MonoDataMedium
 import com.example.ui.theme.MonoDataSmall
+import com.example.ui.components.SenseiIcons
 
 sealed class StorageContentRoute {
     data object Root : StorageContentRoute()
@@ -362,7 +356,7 @@ private fun StorageContentRootView(
 
         item(key = "__bucket_apps__") {
             StorageContentBucketRow(
-                icon = Icons.Rounded.Apps,
+                icon = SenseiIcons.Apps,
                 color = appsColor,
                 title = stringResource(R.string.content_apps),
                 description = stringResource(R.string.content_apps_desc),
@@ -375,7 +369,7 @@ private fun StorageContentRootView(
         }
         item(key = "__bucket_user__") {
             StorageContentBucketRow(
-                icon = Icons.Rounded.FolderOpen,
+                icon = SenseiIcons.FolderOpen,
                 color = userColor,
                 title = stringResource(R.string.content_user_files),
                 description = stringResource(R.string.content_user_files_desc),
@@ -388,7 +382,7 @@ private fun StorageContentRootView(
         }
         item(key = "__bucket_system__") {
             StorageContentBucketRow(
-                icon = Icons.Rounded.Memory,
+                icon = SenseiIcons.Memory,
                 color = sysColor,
                 title = stringResource(R.string.content_system_data),
                 description = stringResource(R.string.content_system_data_desc),
@@ -571,7 +565,7 @@ private fun StorageContentAppsView(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            Icons.AutoMirrored.Rounded.Sort,
+                            SenseiIcons.Sort,
                             contentDescription = stringResource(R.string.action_sort),
                             tint = MaterialTheme.colorScheme.primary,
                         )
@@ -753,7 +747,7 @@ private fun StorageContentUserFilesView(
                 modifier = Modifier.padding(24.dp),
             ) {
                 EmptyFilterState(
-                    icon = Icons.Rounded.FolderOpen,
+                    icon = SenseiIcons.FolderOpen,
                     title = stringResource(R.string.storage_content_no_scan_title),
                     subtitle = stringResource(R.string.storage_content_no_scan_subtitle),
                 )
@@ -823,7 +817,7 @@ private fun StorageContentUserFilesView(
                 onClick = onToggleShowHidden,
                 leadingIcon = {
                     Icon(
-                        imageVector = if (showHidden) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
+                        imageVector = if (showHidden) SenseiIcons.Visibility else SenseiIcons.VisibilityOff,
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
                     )
@@ -846,7 +840,7 @@ private fun StorageContentUserFilesView(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
-                            Icons.AutoMirrored.Rounded.Sort,
+                            SenseiIcons.Sort,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(18.dp),
@@ -897,7 +891,7 @@ private fun StorageContentUserFilesView(
 
         if (entries.isEmpty()) {
             EmptyFilterState(
-                icon = Icons.Rounded.FolderOpen,
+                icon = SenseiIcons.FolderOpen,
                 title = stringResource(R.string.storage_content_empty_folder_title),
                 subtitle = stringResource(R.string.storage_content_empty_folder_subtitle),
             )
@@ -932,7 +926,7 @@ private fun StorageContentUserFilesView(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.Folder,
+                                        imageVector = SenseiIcons.Folder,
                                         contentDescription = stringResource(R.string.cd_folder_icon),
                                         tint = dominantColor,
                                         modifier = Modifier.size(22.dp),

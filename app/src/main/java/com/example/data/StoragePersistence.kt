@@ -53,7 +53,7 @@ object StoragePersistence {
 
     private const val SNAPSHOT_DIR = "scan_snapshots"
     private const val SNAPSHOT_MAGIC = 0x534E5331 // "SNS1"
-    private const val SNAPSHOT_VERSION = 1
+    private const val SNAPSHOT_VERSION = 2
     private const val LAST_ACTIVE_FILE = "last_active_uri.txt"
     private const val HISTORY_FILE = "storage_history.json"
     private const val MAX_HISTORY_ENTRIES = 120
@@ -124,10 +124,6 @@ object StoragePersistence {
                         out.writeByte(cat.ordinal)
                         out.writeLong(bytes)
                     }
-                    out.writeInt(folder.childFolderIds.size)
-                    for (cid in folder.childFolderIds) out.writeUTF(cid)
-                    out.writeInt(folder.childFileIds.size)
-                    for (fid in folder.childFileIds) out.writeUTF(fid)
                 }
             }
             if (target.exists()) target.delete()
@@ -219,13 +215,6 @@ object StoragePersistence {
                         val cIdx = input.readByte().toInt().coerceIn(0, categories.lastIndex)
                         catMap[categories[cIdx]] = input.readLong()
                     }
-                    val childFolderCount = input.readInt().coerceAtLeast(0)
-                    val childFolders = ArrayList<String>(childFolderCount)
-                    repeat(childFolderCount) { childFolders.add(input.readUTF()) }
-                    val childFileCount = input.readInt().coerceAtLeast(0)
-                    val childFiles = ArrayList<String>(childFileCount)
-                    repeat(childFileCount) { childFiles.add(input.readUTF()) }
-
                     folders[id] = FolderNode(
                         id = id,
                         documentId = docId,
@@ -240,16 +229,38 @@ object StoragePersistence {
                         directFolderCount = directFolders,
                         recursiveFolderCount = recFolders,
                         categoryBytes = catMap,
+                        childFolderIds = emptyList(),
+                        childFileIds = emptyList(),
+                        isReadable = isReadable,
+                    )
+                }
+
+                // Rebuild child ID lists from parent pointers instead of storing duplicate IDs on disk.
+                val childFoldersByParent = HashMap<String, MutableList<String>>(folders.size)
+                for (folder in folders.values) {
+                    val pid = folder.parentId ?: continue
+                    childFoldersByParent.getOrPut(pid) { ArrayList() }.add(folder.id)
+                }
+                val childFilesByParent = HashMap<String, MutableList<String>>(folders.size)
+                for (entry in files) {
+                    childFilesByParent.getOrPut(entry.parentFolderId) { ArrayList() }.add(entry.id)
+                }
+                val rebuiltFolders = LinkedHashMap<String, FolderNode>(folders.size)
+                for ((id, node) in folders) {
+                    val childFolders = childFoldersByParent[id]?.apply {
+                        sortByDescending { folders[it]?.totalBytes ?: 0L }
+                    } ?: emptyList()
+                    val childFiles = childFilesByParent[id] ?: emptyList()
+                    rebuiltFolders[id] = node.copy(
                         childFolderIds = childFolders,
                         childFileIds = childFiles,
-                        isReadable = isReadable,
                     )
                 }
 
                 StorageScanner.buildScanResult(
                     source = source,
                     rootFolderId = rootFolderId,
-                    folders = folders,
+                    folders = rebuiltFolders,
                     files = files,
                     scannedAtMillis = scannedAtMillis,
                     skippedCount = skippedCount,

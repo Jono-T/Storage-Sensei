@@ -26,16 +26,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -76,6 +70,7 @@ import com.example.ui.components.EmptyFilterState
 import com.example.ui.components.FileRowItem
 import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataSmall
+import com.example.ui.components.SenseiIcons
 
 private const val SIZE_100MB_BYTES = 100L * 1024L * 1024L
 private const val SIZE_1GB_BYTES = 1024L * 1024L * 1024L
@@ -190,7 +185,7 @@ fun FilesScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Sort,
+                            imageVector = SenseiIcons.Sort,
                             contentDescription = stringResource(R.string.action_sort),
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp),
@@ -239,7 +234,7 @@ fun FilesScreen(
                     onClick = { onSetMinSize(if (selected) null else SIZE_100MB_BYTES) },
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Rounded.Storage,
+                            imageVector = SenseiIcons.Storage,
                             contentDescription = null,
                             modifier = Modifier.size(15.dp),
                         )
@@ -256,7 +251,7 @@ fun FilesScreen(
                     onClick = { onSetMinSize(if (selected) null else SIZE_1GB_BYTES) },
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Rounded.Storage,
+                            imageVector = SenseiIcons.Storage,
                             contentDescription = null,
                             modifier = Modifier.size(15.dp),
                         )
@@ -273,7 +268,7 @@ fun FilesScreen(
                     onClick = { onSetOlderDays(if (selected) null else DAYS_6_MONTHS) },
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Rounded.Schedule,
+                            imageVector = SenseiIcons.Schedule,
                             contentDescription = null,
                             modifier = Modifier.size(15.dp),
                         )
@@ -290,7 +285,7 @@ fun FilesScreen(
                     onClick = { onSetOlderDays(if (selected) null else DAYS_1_YEAR) },
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Rounded.Schedule,
+                            imageVector = SenseiIcons.Schedule,
                             contentDescription = null,
                             modifier = Modifier.size(15.dp),
                         )
@@ -419,7 +414,7 @@ fun FilesScreen(
                             modifier = Modifier.testTag("files_batch_delete_button"),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
+                                imageVector = SenseiIcons.DeleteOutline,
                                 contentDescription = stringResource(R.string.action_delete_file),
                                 tint = if (deletableSelected.isNotEmpty()) {
                                     MaterialTheme.colorScheme.error
@@ -463,7 +458,7 @@ fun FilesScreen(
                         modifier = Modifier.testTag("files_select_mode_button"),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.CheckBox,
+                            imageVector = SenseiIcons.CheckBox,
                             contentDescription = stringResource(R.string.action_select),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(19.dp),
@@ -477,7 +472,7 @@ fun FilesScreen(
 
         if (filteredFiles.isEmpty()) {
             EmptyFilterState(
-                icon = Icons.Rounded.SearchOff,
+                icon = SenseiIcons.SearchOff,
                 title = stringResource(R.string.no_results_title),
                 subtitle = stringResource(R.string.no_results_subtitle),
                 actionLabel = if (hasActiveFilter) stringResource(R.string.action_clear_filters) else null,

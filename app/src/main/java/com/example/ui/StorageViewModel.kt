@@ -442,14 +442,41 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
             FolderSortOption.SIZE_DESC -> matching.sortedByDescending { it.totalBytes }
             FolderSortOption.SIZE_ASC -> matching.sortedBy { it.totalBytes }
             FolderSortOption.NAME_ASC -> matching.sortedBy { it.name.lowercase() }
+            FolderSortOption.NAME_DESC -> matching.sortedByDescending { it.name.lowercase() }
+            FolderSortOption.MODIFIED_DESC -> {
+                val lastModifiedByFolder = computeFolderLastModified(result)
+                matching.sortedWith(
+                    compareByDescending<FolderNode> { lastModifiedByFolder[it.id] ?: 0L }
+                        .thenBy { it.name.lowercase() }
+                )
+            }
+            FolderSortOption.MODIFIED_ASC -> {
+                val lastModifiedByFolder = computeFolderLastModified(result)
+                matching.sortedWith(
+                    compareBy<FolderNode> {
+                        val ts = lastModifiedByFolder[it.id] ?: 0L
+                        if (ts > 0L) ts else Long.MAX_VALUE
+                    }.thenBy { it.name.lowercase() }
+                )
+            }
+            FolderSortOption.TYPE -> matching.sortedWith(
+                compareBy({ FormatUtils.dominantCategory(it.categoryBytes).ordinal }, { -it.totalBytes })
+            )
             FolderSortOption.FILES_DESC -> matching.sortedByDescending { it.recursiveFileCount }
         }
         val directFiles = if (showAllFlat || q.isNotEmpty() || currentFolder == null) {
             emptyList()
         } else {
-            currentFolder.childFileIds
-                .mapNotNull { result.filesById[it] }
-                .sortedByDescending { it.sizeBytes }
+            val rawDirect = currentFolder.childFileIds.mapNotNull { result.filesById[it] }
+            when (sortOption) {
+                FolderSortOption.SIZE_DESC, FolderSortOption.FILES_DESC -> rawDirect.sortedByDescending { it.sizeBytes }
+                FolderSortOption.SIZE_ASC -> rawDirect.sortedBy { it.sizeBytes }
+                FolderSortOption.NAME_ASC -> rawDirect.sortedBy { it.name.lowercase() }
+                FolderSortOption.NAME_DESC -> rawDirect.sortedByDescending { it.name.lowercase() }
+                FolderSortOption.MODIFIED_DESC -> rawDirect.sortedByDescending { it.lastModified }
+                FolderSortOption.MODIFIED_ASC -> rawDirect.sortedBy { it.lastModified }
+                FolderSortOption.TYPE -> rawDirect.sortedWith(compareBy({ it.category.ordinal }, { -it.sizeBytes }))
+            }
         }
         val directTotal = directFiles.sumOf { it.sizeBytes }
         val referenceSize = if (showAllFlat || q.isNotEmpty()) {
@@ -464,6 +491,24 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
             referenceSizeBytes = referenceSize,
             isComputing = false,
         )
+    }
+
+    private fun computeFolderLastModified(result: StorageScanResult): Map<String, Long> {
+        val latest = HashMap<String, Long>(result.folders.size)
+        for (file in result.files) {
+            val mod = file.lastModified
+            if (mod <= 0L) continue
+            var folderId: String? = file.parentFolderId
+            var steps = 0
+            while (folderId != null && steps < 64) {
+                val existing = latest[folderId] ?: 0L
+                if (mod <= existing) break
+                latest[folderId] = mod
+                folderId = result.folders[folderId]?.parentId
+                steps++
+            }
+        }
+        return latest
     }
 
     override fun onCleared() {

@@ -26,12 +26,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Compare
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -73,6 +68,7 @@ import com.example.ui.components.FileThumbnail
 import com.example.ui.components.SenseiImageLoader
 import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataSmall
+import com.example.ui.components.SenseiIcons
 
 private enum class DedupSelectionRule {
     KEEP_NEWEST,
@@ -232,7 +228,7 @@ fun DeduplicatorScreen(
             ) {
                 item(key = "rule_icon") {
                     Icon(
-                        imageVector = Icons.Rounded.AutoAwesome,
+                        imageVector = SenseiIcons.AutoAwesome,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(16.dp),
@@ -285,7 +281,7 @@ fun DeduplicatorScreen(
 
         if (groups.isEmpty() && !isScanning) {
             EmptyFilterState(
-                icon = Icons.Rounded.ContentCopy,
+                icon = SenseiIcons.ContentCopy,
                 title = stringResource(R.string.dedup_empty_title),
                 subtitle = if (hasSafScan) {
                     stringResource(R.string.dedup_empty_clean)
@@ -340,7 +336,7 @@ fun DeduplicatorScreen(
                                         modifier = Modifier.testTag("dedup_compare_${group.hashKey.take(8)}"),
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.Compare,
+                                            imageVector = SenseiIcons.Compare,
                                             contentDescription = null,
                                             modifier = Modifier.size(16.dp),
                                         )
@@ -399,7 +395,7 @@ fun DeduplicatorScreen(
                                         if (file.canDelete) {
                                             IconButton(onClick = { pendingDelete = file }) {
                                                 Icon(
-                                                    Icons.Rounded.DeleteOutline,
+                                                    SenseiIcons.DeleteOutline,
                                                     contentDescription = stringResource(R.string.cd_delete_duplicate),
                                                     tint = MaterialTheme.colorScheme.error,
                                                 )
@@ -556,7 +552,7 @@ private fun SideBySideCompareDialog(
                                 )
                                 if (painter.state !is AsyncImagePainter.State.Success) {
                                     Icon(
-                                        imageVector = Icons.Rounded.Image,
+                                        imageVector = SenseiIcons.Image,
                                         contentDescription = null,
                                         tint = palette.textTertiary,
                                         modifier = Modifier.size(28.dp),

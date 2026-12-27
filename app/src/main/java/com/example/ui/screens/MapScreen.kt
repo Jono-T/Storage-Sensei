@@ -33,15 +33,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.Palette
-import androidx.compose.material.icons.rounded.Whatshot
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -93,6 +87,7 @@ import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataLarge
 import com.example.ui.theme.MonoDataMedium
 import com.example.ui.theme.MonoDataSmall
+import com.example.ui.components.SenseiIcons
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -302,7 +297,7 @@ fun MapScreen(
                 ) { _ ->
                     if (treemapItems.isEmpty()) {
                         EmptyFilterState(
-                            icon = Icons.Rounded.GridView,
+                            icon = SenseiIcons.GridView,
                             title = stringResource(R.string.empty_folder_title),
                             subtitle = stringResource(R.string.empty_folder_subtitle),
                         )
@@ -414,8 +409,8 @@ fun MapScreen(
                             ) {
                                 Icon(
                                     imageVector = when {
-                                        item.id == TreemapLayout.OTHER_GROUP_ID -> Icons.Rounded.MoreHoriz
-                                        item.isFolder -> Icons.Rounded.Folder
+                                        item.id == TreemapLayout.OTHER_GROUP_ID -> SenseiIcons.MoreHoriz
+                                        item.isFolder -> SenseiIcons.Folder
                                         else -> categoryIcon(item.dominantCategory)
                                     },
                                     contentDescription = null,
@@ -510,7 +505,7 @@ fun MapScreen(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.GridView,
+                                    imageVector = SenseiIcons.GridView,
                                     contentDescription = null,
                                     tint = palette.textTertiary,
                                     modifier = Modifier.size(20.dp),
@@ -656,7 +651,7 @@ fun MapScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
+                                imageVector = SenseiIcons.AutoAwesome,
                                 contentDescription = null,
                                 tint = accent,
                                 modifier = Modifier.size(18.dp),
@@ -676,7 +671,7 @@ fun MapScreen(
                             )
                         }
                         Icon(
-                            imageVector = Icons.Rounded.ChevronRight,
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                             contentDescription = null,
                             tint = accent,
                         )
@@ -706,11 +701,13 @@ fun MapScreen(
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(volumes, key = { it.id }) { vol ->
+                    volumes.forEach { vol ->
                         StorageVolumeCard(
                             volume = vol,
                             onAnalyzeVolume = { onAnalyzeVolume(vol) },
@@ -784,7 +781,7 @@ fun MapScreen(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.Folder,
+                                        imageVector = SenseiIcons.Folder,
                                         contentDescription = stringResource(R.string.cd_folder_icon),
                                         tint = itemColor,
                                         modifier = Modifier.size(20.dp),
@@ -842,14 +839,14 @@ private fun ColorModeToggle(
             ToggleSegment(
                 selected = mode == TreemapColorMode.BY_TYPE,
                 onClick = { onModeChange(TreemapColorMode.BY_TYPE) },
-                icon = Icons.Rounded.Palette,
+                icon = SenseiIcons.Palette,
                 label = stringResource(R.string.action_color_by_type),
                 tag = "color_mode_type",
             )
             ToggleSegment(
                 selected = mode == TreemapColorMode.BY_SIZE,
                 onClick = { onModeChange(TreemapColorMode.BY_SIZE) },
-                icon = Icons.Rounded.Whatshot,
+                icon = SenseiIcons.Whatshot,
                 label = stringResource(R.string.action_color_by_heat),
                 tag = "color_mode_heat",
             )

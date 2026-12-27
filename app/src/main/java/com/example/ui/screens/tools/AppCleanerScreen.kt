@@ -13,8 +13,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -38,6 +36,7 @@ import com.example.ui.components.EmptyFilterState
 import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataMedium
 import com.example.ui.theme.MonoDataSmall
+import com.example.ui.components.SenseiIcons
 
 @Composable
 fun AppCleanerScreen(
@@ -98,7 +97,7 @@ fun AppCleanerScreen(
 
         if (items.isEmpty() && !isScanning) {
             EmptyFilterState(
-                icon = Icons.Rounded.DeleteSweep,
+                icon = SenseiIcons.DeleteSweep,
                 title = stringResource(R.string.app_cleaner_empty_title),
                 subtitle = if (shizukuReady || hasUsageAccess) {
                     stringResource(R.string.app_cleaner_empty_tidy)
@@ -154,7 +153,7 @@ fun AppCleanerScreen(
                         if (shizukuReady && item.externalCacheBytes > 0L) {
                             IconButton(onClick = { onClearAppCache(item) }) {
                                 Icon(
-                                    Icons.Rounded.DeleteOutline,
+                                    SenseiIcons.DeleteOutline,
                                     contentDescription = stringResource(R.string.cd_clear_external_cache),
                                     tint = palette.apps,
                                 )

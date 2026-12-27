@@ -32,21 +32,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Android
-import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.FolderZip
-import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.PhoneAndroid
-import androidx.compose.material.icons.rounded.SdCard
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Usb
-import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -85,14 +73,15 @@ import com.example.ui.theme.LocalSenseiPalette
 import com.example.ui.theme.MonoDataMedium
 import com.example.ui.theme.MonoDataSmall
 
+@Composable
 fun categoryIcon(category: FileCategory): ImageVector = when (category) {
-    FileCategory.VIDEOS -> Icons.Rounded.VideoFile
-    FileCategory.IMAGES -> Icons.Rounded.Image
-    FileCategory.AUDIO -> Icons.Rounded.AudioFile
-    FileCategory.DOCUMENTS -> Icons.Rounded.Description
-    FileCategory.ARCHIVES -> Icons.Rounded.FolderZip
-    FileCategory.APPS -> Icons.Rounded.Android
-    FileCategory.OTHER -> Icons.Rounded.InsertDriveFile
+    FileCategory.VIDEOS -> SenseiIcons.VideoFile
+    FileCategory.IMAGES -> SenseiIcons.Image
+    FileCategory.AUDIO -> SenseiIcons.AudioFile
+    FileCategory.DOCUMENTS -> SenseiIcons.Description
+    FileCategory.ARCHIVES -> SenseiIcons.FolderZip
+    FileCategory.APPS -> SenseiIcons.Android
+    FileCategory.OTHER -> SenseiIcons.InsertDriveFile
 }
 
 @Composable
@@ -104,14 +93,14 @@ fun StorageVolumeCard(
     val palette = LocalSenseiPalette.current
     val accent = if (volume.isRemovable) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
     val icon = when {
-        volume.isPrimary -> Icons.Rounded.PhoneAndroid
-        volume.label.contains("usb", ignoreCase = true) -> Icons.Rounded.Usb
-        else -> Icons.Rounded.SdCard
+        volume.isPrimary -> SenseiIcons.PhoneAndroid
+        volume.label.contains("usb", ignoreCase = true) -> SenseiIcons.Usb
+        else -> SenseiIcons.SdCard
     }
 
     Surface(
         modifier = modifier
-            .width(268.dp)
+            .fillMaxWidth()
             .clip(MaterialTheme.shapes.large)
             .clickable(onClick = onAnalyzeVolume)
             .testTag("volume_card_${volume.id}"),
@@ -253,7 +242,7 @@ fun SavedSourcesStrip(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
-                        imageVector = if (source.isExternalVolume) Icons.Rounded.SdCard else Icons.Rounded.FolderOpen,
+                        imageVector = if (source.isExternalVolume) SenseiIcons.SdCard else SenseiIcons.FolderOpen,
                         contentDescription = null,
                         tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(16.dp),
@@ -357,7 +346,7 @@ fun BreadcrumbBar(
                 ) {
                     if (index == 0) {
                         Icon(
-                            imageVector = Icons.Rounded.Folder,
+                            imageVector = SenseiIcons.Folder,
                             contentDescription = null,
                             tint = if (isLast) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(14.dp),
@@ -680,7 +669,7 @@ fun OnboardingEmptyView(
                         ),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.FolderOpen,
+                            imageVector = SenseiIcons.FolderOpen,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp),
                         )
@@ -763,12 +752,14 @@ fun OnboardingEmptyView(
                     .padding(horizontal = 16.dp),
             )
             Spacer(modifier = Modifier.height(8.dp))
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.fillMaxWidth(),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 600.dp)
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(volumes, key = { it.id }) { vol ->
+                volumes.forEach { vol ->
                     StorageVolumeCard(
                         volume = vol,
                         onAnalyzeVolume = { onAnalyzeVolume(vol) },
