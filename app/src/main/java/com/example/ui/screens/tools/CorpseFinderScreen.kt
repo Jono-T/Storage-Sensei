@@ -169,6 +169,28 @@ fun CorpseFinderScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (corpse.lastModifiedMillis > 0L) {
+                                Text(
+                                    stringResource(
+                                        R.string.corpse_last_modified_fmt,
+                                        FormatUtils.formatRelativeTime(corpse.lastModifiedMillis),
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textTertiary,
+                                    maxLines = 1,
+                                )
+                            }
+                            if (corpse.largestChildren.isNotEmpty()) {
+                                corpse.largestChildren.take(3).forEach { (childName, childBytes) ->
+                                    Text(
+                                        "• $childName (${FormatUtils.formatBytes(childBytes)})",
+                                        style = MonoDataSmall,
+                                        color = palette.textTertiary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
@@ -197,14 +219,44 @@ fun CorpseFinderScreen(
             onDismissRequest = { pendingDelete = null },
             title = { Text(stringResource(R.string.corpse_delete_title)) },
             text = {
-                Text(
-                    stringResource(
-                        R.string.corpse_delete_body,
-                        corpse.packageName,
-                        FormatUtils.formatBytes(corpse.sizeBytes),
-                        corpse.locationType,
-                    ),
-                )
+                Column {
+                    Text(
+                        stringResource(
+                            R.string.corpse_delete_body,
+                            corpse.packageName,
+                            FormatUtils.formatBytes(corpse.sizeBytes),
+                            corpse.locationType,
+                        ),
+                    )
+                    if (corpse.lastModifiedMillis > 0L) {
+                        Text(
+                            stringResource(
+                                R.string.corpse_last_modified_fmt,
+                                FormatUtils.formatRelativeTime(corpse.lastModifiedMillis),
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textTertiary,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
+                    }
+                    if (corpse.largestChildren.isNotEmpty()) {
+                        Text(
+                            stringResource(R.string.corpse_largest_items_label),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                        corpse.largestChildren.take(3).forEach { (childName, childBytes) ->
+                            Text(
+                                "• $childName (${FormatUtils.formatBytes(childBytes)})",
+                                style = MonoDataSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(

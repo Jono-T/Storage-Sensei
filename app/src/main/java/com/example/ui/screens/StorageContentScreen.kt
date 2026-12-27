@@ -66,6 +66,7 @@ import com.example.data.FolderNode
 import com.example.data.FormatUtils
 import com.example.data.InstalledAppInfo
 import com.example.data.PrimaryStorageBreakdown
+import com.example.data.SenseiToolsAnalyzer
 import com.example.data.StorageScanResult
 import com.example.ui.components.AppIconThumbnail
 import com.example.ui.components.BreadcrumbBar
@@ -236,9 +237,11 @@ fun StorageContentScreen(
         when (route) {
             StorageContentRoute.Root -> StorageContentRootView(
                 breakdown = breakdown,
+                activeResult = activeResult,
                 onOpenApps = onOpenApps,
                 onOpenUserFiles = onOpenUserFiles,
                 onOpenSystemStorage = onOpenSystemStorage,
+                onNavigateFolder = onNavigateFolder,
             )
 
             StorageContentRoute.Apps -> StorageContentAppsView(
@@ -271,14 +274,19 @@ fun StorageContentScreen(
 @Composable
 private fun StorageContentRootView(
     breakdown: PrimaryStorageBreakdown?,
+    activeResult: StorageScanResult?,
     onOpenApps: () -> Unit,
     onOpenUserFiles: () -> Unit,
     onOpenSystemStorage: () -> Unit,
+    onNavigateFolder: (String) -> Unit,
 ) {
     val palette = LocalSenseiPalette.current
     val appsColor = palette.apps
     val userColor = palette.images
     val sysColor = palette.other
+    val spotlight = remember(activeResult) {
+        activeResult?.let { SenseiToolsAnalyzer.computeMediaSpotlight(it) }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -391,6 +399,110 @@ private fun StorageContentRootView(
                 testTag = "storage_bucket_system_data",
                 onClick = onOpenSystemStorage,
             )
+        }
+
+        if (spotlight != null && spotlight.items.isNotEmpty()) {
+            item(key = "__spotlight_card__") {
+                Surface(
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, palette.hairline),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                        .testTag("storage_spotlight_card"),
+                ) {
+                    Column(modifier = Modifier.padding(vertical = 14.dp)) {
+                        Text(
+                            text = stringResource(R.string.spotlight_header),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        spotlight.items.forEachIndexed { index, stat ->
+                            val (icon, tint) = when {
+                                stat.folderPath.equals("Download", ignoreCase = true) ->
+                                    SenseiIcons.FileDownload to palette.archives
+                                stat.folderPath.equals("DCIM", ignoreCase = true) ->
+                                    SenseiIcons.Image to palette.images
+                                stat.folderPath.startsWith("Android/media/", ignoreCase = true) ->
+                                    SenseiIcons.VideoFile to palette.videos
+                                else -> SenseiIcons.Folder to palette.folder
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 56.dp)
+                                    .clickable {
+                                        val targetId = stat.folderId
+                                        if (targetId != null) onNavigateFolder(targetId)
+                                        else onOpenUserFiles()
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    .testTag("storage_spotlight_row_${stat.folderPath}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(tint.copy(alpha = 0.14f)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        tint = tint,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stat.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val countLabel = stringResource(R.string.spotlight_files_fmt, stat.fileCount)
+                                    val subLine = if (!stat.detailText.isNullOrBlank()) {
+                                        "$countLabel · ${stat.detailText}"
+                                    } else {
+                                        countLabel
+                                    }
+                                    Text(
+                                        text = subLine,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = FormatUtils.formatBytes(stat.totalBytes),
+                                    style = MonoDataMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = tint,
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            if (index < spotlight.items.lastIndex) {
+                                HorizontalDivider(
+                                    color = palette.hairline.copy(alpha = 0.45f),
+                                    modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

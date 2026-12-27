@@ -10,9 +10,13 @@ import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import android.net.Uri
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.zip.Deflater
+import java.util.zip.DeflaterOutputStream
+import java.util.zip.InflaterInputStream
 
 data class ScanDelta(
     val previousScannedAtMillis: Long,
@@ -53,7 +57,12 @@ object StoragePersistence {
 
     private const val SNAPSHOT_DIR = "scan_snapshots"
     private const val SNAPSHOT_MAGIC = 0x534E5331 // "SNS1"
-    private const val SNAPSHOT_VERSION = 2
+    private const val SNAPSHOT_VERSION = 3
+    private const val MAX_UTF8_STRING_BYTES = 8 * 1024 * 1024
+    private const val FLAG_CAN_DELETE = 1
+    private const val FLAG_SAME_DOC_ID = 2
+    private const val FLAG_DERIVED_REL_PATH = 4
+    private const val FLAG_DERIVED_FILE_URI = 8
     private const val LAST_ACTIVE_FILE = "last_active_uri.txt"
     private const val HISTORY_FILE = "storage_history.json"
     private const val MAX_HISTORY_ENTRIES = 120
@@ -69,49 +78,82 @@ object StoragePersistence {
         return File(dir, "$hash.bin")
     }
 
+    private fun DataOutputStream.writeUtf8(value: String) {
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        writeInt(bytes.size)
+        if (bytes.isNotEmpty()) write(bytes)
+    }
+
+    private fun DataInputStream.readUtf8(): String {
+        val len = readInt()
+        require(len in 0..MAX_UTF8_STRING_BYTES) { "Invalid UTF-8 length: $len" }
+        if (len == 0) return ""
+        val buf = ByteArray(len)
+        readFully(buf)
+        return String(buf, Charsets.UTF_8)
+    }
+
     suspend fun saveSnapshot(context: Context, result: StorageScanResult) = withContext(Dispatchers.IO) {
         runCatching {
             val target = snapshotFile(context, result.source.treeUri)
             val tmp = File(target.parentFile, "${target.name}.tmp")
-            DataOutputStream(BufferedOutputStream(FileOutputStream(tmp), 32_768)).use { out ->
-                out.writeInt(SNAPSHOT_MAGIC)
-                out.writeInt(SNAPSHOT_VERSION)
+            FileOutputStream(tmp).use { fos ->
+                writeSnapshotToStream(fos, result)
+            }
+            if (target.exists()) target.delete()
+            tmp.renameTo(target)
+            File(context.filesDir, "$SNAPSHOT_DIR/$LAST_ACTIVE_FILE").writeText(result.source.treeUri)
+        }
+    }
+
+    internal fun writeSnapshotToStream(rawOut: java.io.OutputStream, result: StorageScanResult) {
+        val bos = BufferedOutputStream(rawOut, 32_768)
+        val header = DataOutputStream(bos)
+        header.writeInt(SNAPSHOT_MAGIC)
+        header.writeInt(SNAPSHOT_VERSION)
+        header.flush()
+
+        val deflater = Deflater(Deflater.BEST_SPEED)
+        try {
+            DataOutputStream(BufferedOutputStream(DeflaterOutputStream(bos, deflater, 32_768), 32_768)).use { out ->
                 // Source
-                out.writeUTF(result.source.treeUri)
-                out.writeUTF(result.source.displayName)
+                out.writeUtf8(result.source.treeUri)
+                out.writeUtf8(result.source.displayName)
                 out.writeBoolean(result.source.isExternalVolume)
                 out.writeLong(result.source.lastScannedAt)
                 out.writeLong(result.source.lastTotalBytes)
                 out.writeInt(result.source.lastFileCount)
                 // Metadata
-                out.writeUTF(result.rootFolderId)
+                out.writeUtf8(result.rootFolderId)
                 out.writeLong(result.scannedAtMillis)
                 out.writeInt(result.skippedCount)
-                // Files (already sorted by SIZE_DESC)
-                out.writeInt(result.files.size)
+
+                // MIME dictionary
+                val mimeList = ArrayList<String>(64)
+                val mimeIndex = HashMap<String, Int>(64)
                 for (f in result.files) {
-                    out.writeUTF(f.id)
-                    out.writeUTF(f.documentId)
-                    out.writeUTF(f.uriString)
-                    out.writeUTF(f.name)
-                    out.writeUTF(f.mimeType)
-                    out.writeLong(f.sizeBytes)
-                    out.writeLong(f.lastModified)
-                    out.writeByte(f.category.ordinal)
-                    out.writeUTF(f.parentFolderId)
-                    out.writeUTF(f.relativePath)
-                    out.writeBoolean(f.canDelete)
+                    if (!mimeIndex.containsKey(f.mimeType)) {
+                        mimeIndex[f.mimeType] = mimeList.size
+                        mimeList.add(f.mimeType)
+                    }
                 }
-                // Folders
-                out.writeInt(result.folders.size)
-                for (folder in result.folders.values) {
-                    out.writeUTF(folder.id)
-                    out.writeUTF(folder.documentId)
-                    out.writeUTF(folder.uriString)
-                    out.writeUTF(folder.name)
-                    out.writeUTF(folder.relativePath)
-                    out.writeBoolean(folder.parentId != null)
-                    if (folder.parentId != null) out.writeUTF(folder.parentId)
+                out.writeInt(mimeList.size)
+                for (mime in mimeList) out.writeUtf8(mime)
+
+                // Folder table (written first so files reference integer folder indices)
+                val folderList = ArrayList<FolderNode>(result.folders.values)
+                val folderIndex = HashMap<String, Int>(folderList.size)
+                folderList.forEachIndexed { idx, folder -> folderIndex[folder.id] = idx }
+                out.writeInt(folderList.size)
+                for (folder in folderList) {
+                    out.writeUtf8(folder.id)
+                    val sameDocId = folder.documentId == folder.id
+                    out.writeBoolean(sameDocId)
+                    if (!sameDocId) out.writeUtf8(folder.documentId)
+                    out.writeUtf8(folder.uriString)
+                    out.writeUtf8(folder.name)
+                    out.writeUtf8(folder.relativePath)
+                    out.writeInt(folder.parentId?.let { folderIndex[it] } ?: -1)
                     out.writeInt(folder.depth)
                     out.writeLong(folder.totalBytes)
                     out.writeInt(folder.directFileCount)
@@ -125,10 +167,46 @@ object StoragePersistence {
                         out.writeLong(bytes)
                     }
                 }
+
+                // Files (already sorted by SIZE_DESC) using interned MIME & folder indices
+                val isDirectSource = result.source.treeUri.startsWith("file://") ||
+                    result.source.treeUri.startsWith("shizuku://")
+                out.writeInt(result.files.size)
+                for (f in result.files) {
+                    val parentIdx = folderIndex[f.parentFolderId] ?: -1
+                    val parentFolder = if (parentIdx >= 0) folderList[parentIdx] else null
+                    val derivedRel = if (parentFolder == null || parentFolder.relativePath.isEmpty()) {
+                        f.name
+                    } else {
+                        "${parentFolder.relativePath}/${f.name}"
+                    }
+                    val derivedUri = if (isDirectSource) {
+                        Uri.fromFile(File(f.id)).toString()
+                    } else {
+                        null
+                    }
+                    var flags = 0
+                    if (f.canDelete) flags = flags or FLAG_CAN_DELETE
+                    if (f.documentId == f.id) flags = flags or FLAG_SAME_DOC_ID
+                    if (f.relativePath == derivedRel) flags = flags or FLAG_DERIVED_REL_PATH
+                    if (derivedUri != null && f.uriString == derivedUri) flags = flags or FLAG_DERIVED_FILE_URI
+
+                    out.writeByte(flags)
+                    out.writeUtf8(f.id)
+                    if ((flags and FLAG_SAME_DOC_ID) == 0) out.writeUtf8(f.documentId)
+                    out.writeUtf8(f.name)
+                    if ((flags and FLAG_DERIVED_FILE_URI) == 0) out.writeUtf8(f.uriString)
+                    out.writeInt(mimeIndex[f.mimeType] ?: 0)
+                    out.writeLong(f.sizeBytes)
+                    out.writeLong(f.lastModified)
+                    out.writeByte(f.category.ordinal)
+                    out.writeInt(parentIdx)
+                    if (parentIdx < 0) out.writeUtf8(f.parentFolderId)
+                    if ((flags and FLAG_DERIVED_REL_PATH) == 0) out.writeUtf8(f.relativePath)
+                }
             }
-            if (target.exists()) target.delete()
-            tmp.renameTo(target)
-            File(context.filesDir, "$SNAPSHOT_DIR/$LAST_ACTIVE_FILE").writeText(result.source.treeUri)
+        } finally {
+            deflater.end()
         }
     }
 
@@ -144,84 +222,68 @@ object StoragePersistence {
         val file = snapshotFile(context, treeUri)
         if (!file.exists() || file.length() <= 8L) return@withContext null
         runCatching {
-            val categories = FileCategory.entries
-            DataInputStream(BufferedInputStream(FileInputStream(file), 32_768)).use { input ->
-                if (input.readInt() != SNAPSHOT_MAGIC) return@runCatching null
-                if (input.readInt() != SNAPSHOT_VERSION) return@runCatching null
+            FileInputStream(file).use { fis -> readSnapshotFromStream(fis) }
+        }.getOrNull()
+    }
 
-                val source = ScannedSource(
-                    treeUri = input.readUTF(),
-                    displayName = input.readUTF(),
-                    isExternalVolume = input.readBoolean(),
-                    lastScannedAt = input.readLong(),
-                    lastTotalBytes = input.readLong(),
-                    lastFileCount = input.readInt(),
-                )
-                val rootFolderId = input.readUTF()
-                val scannedAtMillis = input.readLong()
-                val skippedCount = input.readInt()
+    internal fun readSnapshotFromStream(rawIn: java.io.InputStream): StorageScanResult? {
+        val bis = BufferedInputStream(rawIn, 32_768)
+        val header = DataInputStream(bis)
+        if (header.readInt() != SNAPSHOT_MAGIC) return null
+        if (header.readInt() != SNAPSHOT_VERSION) return null
 
-                val fileCount = input.readInt().coerceAtLeast(0)
-                val files = ArrayList<FileEntry>(fileCount)
-                repeat(fileCount) {
-                    val id = input.readUTF()
-                    val docId = input.readUTF()
-                    val uriStr = input.readUTF()
-                    val name = input.readUTF()
-                    val mime = input.readUTF()
-                    val size = input.readLong()
-                    val mod = input.readLong()
-                    val catIdx = input.readByte().toInt().coerceIn(0, categories.lastIndex)
-                    val parentId = input.readUTF()
-                    val relPath = input.readUTF()
-                    val canDel = input.readBoolean()
-                    files.add(
-                        FileEntry(
-                            id = id,
-                            documentId = docId,
-                            uriString = uriStr,
-                            name = name,
-                            mimeType = mime,
-                            sizeBytes = size,
-                            lastModified = mod,
-                            category = categories[catIdx],
-                            parentFolderId = parentId,
-                            relativePath = relPath,
-                            canDelete = canDel,
-                        )
-                    )
+        val categories = FileCategory.entries
+        return DataInputStream(BufferedInputStream(InflaterInputStream(bis), 32_768)).use { input ->
+            val source = ScannedSource(
+                treeUri = input.readUtf8(),
+                displayName = input.readUtf8(),
+                isExternalVolume = input.readBoolean(),
+                lastScannedAt = input.readLong(),
+                lastTotalBytes = input.readLong(),
+                lastFileCount = input.readInt(),
+            )
+            val rootFolderId = input.readUtf8()
+            val scannedAtMillis = input.readLong()
+            val skippedCount = input.readInt()
+
+            val mimeCount = input.readInt().coerceAtLeast(0)
+            val mimeTable = Array(mimeCount) { input.readUtf8() }
+
+            val folderCount = input.readInt().coerceAtLeast(0)
+            val folderIds = Array(folderCount) { "" }
+            val folderParentIdx = IntArray(folderCount)
+            val folderRaw = ArrayList<FolderNode>(folderCount)
+            repeat(folderCount) { i ->
+                val id = input.readUtf8()
+                val sameDocId = input.readBoolean()
+                val docId = if (sameDocId) id else input.readUtf8()
+                val uriStr = input.readUtf8()
+                val name = input.readUtf8()
+                val relPath = input.readUtf8()
+                val parentIdx = input.readInt()
+                val depth = input.readInt()
+                val totalBytes = input.readLong()
+                val directFiles = input.readInt()
+                val recFiles = input.readInt()
+                val directFolders = input.readInt()
+                val recFolders = input.readInt()
+                val isReadable = input.readBoolean()
+                val catMapCount = input.readInt().coerceAtLeast(0)
+                val catMap = HashMap<FileCategory, Long>(catMapCount)
+                repeat(catMapCount) {
+                    val cIdx = input.readByte().toInt().coerceIn(0, categories.lastIndex)
+                    catMap[categories[cIdx]] = input.readLong()
                 }
-
-                val folderCount = input.readInt().coerceAtLeast(0)
-                val folders = LinkedHashMap<String, FolderNode>(folderCount)
-                repeat(folderCount) {
-                    val id = input.readUTF()
-                    val docId = input.readUTF()
-                    val uriStr = input.readUTF()
-                    val name = input.readUTF()
-                    val relPath = input.readUTF()
-                    val hasParent = input.readBoolean()
-                    val parentId = if (hasParent) input.readUTF() else null
-                    val depth = input.readInt()
-                    val totalBytes = input.readLong()
-                    val directFiles = input.readInt()
-                    val recFiles = input.readInt()
-                    val directFolders = input.readInt()
-                    val recFolders = input.readInt()
-                    val isReadable = input.readBoolean()
-                    val catMapCount = input.readInt().coerceAtLeast(0)
-                    val catMap = HashMap<FileCategory, Long>(catMapCount)
-                    repeat(catMapCount) {
-                        val cIdx = input.readByte().toInt().coerceIn(0, categories.lastIndex)
-                        catMap[categories[cIdx]] = input.readLong()
-                    }
-                    folders[id] = FolderNode(
+                folderIds[i] = id
+                folderParentIdx[i] = parentIdx
+                folderRaw.add(
+                    FolderNode(
                         id = id,
                         documentId = docId,
                         uriString = uriStr,
                         name = name,
                         relativePath = relPath,
-                        parentId = parentId,
+                        parentId = null, // resolved below once all folderIds are known
                         depth = depth,
                         totalBytes = totalBytes,
                         directFileCount = directFiles,
@@ -233,41 +295,99 @@ object StoragePersistence {
                         childFileIds = emptyList(),
                         isReadable = isReadable,
                     )
-                }
-
-                // Rebuild child ID lists from parent pointers instead of storing duplicate IDs on disk.
-                val childFoldersByParent = HashMap<String, MutableList<String>>(folders.size)
-                for (folder in folders.values) {
-                    val pid = folder.parentId ?: continue
-                    childFoldersByParent.getOrPut(pid) { ArrayList() }.add(folder.id)
-                }
-                val childFilesByParent = HashMap<String, MutableList<String>>(folders.size)
-                for (entry in files) {
-                    childFilesByParent.getOrPut(entry.parentFolderId) { ArrayList() }.add(entry.id)
-                }
-                val rebuiltFolders = LinkedHashMap<String, FolderNode>(folders.size)
-                for ((id, node) in folders) {
-                    val childFolders = childFoldersByParent[id]?.apply {
-                        sortByDescending { folders[it]?.totalBytes ?: 0L }
-                    } ?: emptyList()
-                    val childFiles = childFilesByParent[id] ?: emptyList()
-                    rebuiltFolders[id] = node.copy(
-                        childFolderIds = childFolders,
-                        childFileIds = childFiles,
-                    )
-                }
-
-                StorageScanner.buildScanResult(
-                    source = source,
-                    rootFolderId = rootFolderId,
-                    folders = rebuiltFolders,
-                    files = files,
-                    scannedAtMillis = scannedAtMillis,
-                    skippedCount = skippedCount,
-                    alreadySortedBySizeDesc = true,
                 )
             }
-        }.getOrNull()
+
+            val folderRelPaths = Array(folderCount) { folderRaw[it].relativePath }
+            val isDirectSource = source.treeUri.startsWith("file://") ||
+                source.treeUri.startsWith("shizuku://")
+
+            val fileCount = input.readInt().coerceAtLeast(0)
+            val files = ArrayList<FileEntry>(fileCount)
+            val childFilesByFolderIdx = HashMap<Int, MutableList<String>>(folderCount)
+            repeat(fileCount) {
+                val flags = input.readUnsignedByte()
+                val id = input.readUtf8()
+                val docId = if ((flags and FLAG_SAME_DOC_ID) != 0) id else input.readUtf8()
+                val name = input.readUtf8()
+                val uriStr = if ((flags and FLAG_DERIVED_FILE_URI) != 0 && isDirectSource) {
+                    Uri.fromFile(File(id)).toString()
+                } else {
+                    input.readUtf8()
+                }
+                val mimeIdx = input.readInt()
+                val mime = if (mimeIdx in mimeTable.indices) mimeTable[mimeIdx] else "application/octet-stream"
+                val size = input.readLong()
+                val mod = input.readLong()
+                val catIdx = input.readByte().toInt().coerceIn(0, categories.lastIndex)
+                val parentIdx = input.readInt()
+                val parentId = if (parentIdx in folderIds.indices) folderIds[parentIdx] else input.readUtf8()
+                val relPath = if ((flags and FLAG_DERIVED_REL_PATH) != 0) {
+                    val parentRel = if (parentIdx in folderRelPaths.indices) folderRelPaths[parentIdx] else ""
+                    if (parentRel.isEmpty()) name else "$parentRel/$name"
+                } else {
+                    input.readUtf8()
+                }
+                val canDel = (flags and FLAG_CAN_DELETE) != 0
+
+                if (parentIdx in folderIds.indices) {
+                    childFilesByFolderIdx.getOrPut(parentIdx) { ArrayList() }.add(id)
+                }
+                files.add(
+                    FileEntry(
+                        id = id,
+                        documentId = docId,
+                        uriString = uriStr,
+                        name = name,
+                        mimeType = mime,
+                        sizeBytes = size,
+                        lastModified = mod,
+                        category = categories[catIdx],
+                        parentFolderId = parentId,
+                        relativePath = relPath,
+                        canDelete = canDel,
+                    )
+                )
+            }
+
+            // Rebuild parent pointers and child ID lists from compact indices.
+            val childFoldersByIdx = HashMap<Int, MutableList<String>>(folderCount)
+            for (i in 0 until folderCount) {
+                val pIdx = folderParentIdx[i]
+                if (pIdx in folderIds.indices) {
+                    childFoldersByIdx.getOrPut(pIdx) { ArrayList() }.add(folderIds[i])
+                }
+            }
+            val folders = LinkedHashMap<String, FolderNode>(folderCount)
+            val bytesById = HashMap<String, Long>(folderCount)
+            for (i in 0 until folderCount) {
+                bytesById[folderIds[i]] = folderRaw[i].totalBytes
+            }
+            for (i in 0 until folderCount) {
+                val node = folderRaw[i]
+                val pIdx = folderParentIdx[i]
+                val parentId = if (pIdx in folderIds.indices) folderIds[pIdx] else null
+                val childFolders = childFoldersByIdx[i]?.apply {
+                    sortByDescending { bytesById[it] ?: 0L }
+                } ?: emptyList()
+                val childFiles = childFilesByFolderIdx[i] ?: emptyList()
+                folders[node.id] = node.copy(
+                    parentId = parentId,
+                    childFolderIds = childFolders,
+                    childFileIds = childFiles,
+                )
+            }
+
+            StorageScanner.buildScanResult(
+                source = source,
+                rootFolderId = rootFolderId,
+                folders = folders,
+                files = files,
+                scannedAtMillis = scannedAtMillis,
+                skippedCount = skippedCount,
+                alreadySortedBySizeDesc = true,
+            )
+        }
     }
 
     suspend fun deleteSnapshot(context: Context, treeUri: String) = withContext(Dispatchers.IO) {

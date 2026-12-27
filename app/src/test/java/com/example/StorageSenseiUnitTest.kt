@@ -552,4 +552,80 @@ class StorageSenseiUnitTest {
         assertTrue(csv.contains("\"'=SUM(A1:A2), \"\"bad\"\"\""))
         assertTrue(csv.contains("'+folder/evil.csv"))
     }
+
+    @Test
+    fun zeroByteJunkCandidate_skipsDotFilesAndAndroidAndDefaultsUnchecked() {
+        val analyzer = com.example.data.SenseiToolsAnalyzer
+        org.junit.Assert.assertFalse(analyzer.isZeroByteJunkCandidate(".nomedia", 0L, "/storage/emulated/0/DCIM/.nomedia"))
+        org.junit.Assert.assertFalse(analyzer.isZeroByteJunkCandidate(".hidden", 0L, "/storage/emulated/0/Download/.hidden"))
+        org.junit.Assert.assertFalse(analyzer.isZeroByteJunkCandidate("marker.dat", 0L, "/storage/emulated/0/Android/data/com.app/marker.dat"))
+        org.junit.Assert.assertFalse(analyzer.isZeroByteJunkCandidate("nonempty.txt", 12L, "/storage/emulated/0/Download/nonempty.txt"))
+        assertTrue(analyzer.isZeroByteJunkCandidate("empty.txt", 0L, "/storage/emulated/0/Download/empty.txt"))
+        org.junit.Assert.assertFalse(analyzer.isDefaultSelectedJunk(com.example.data.JunkType.ZERO_BYTE_FILE))
+    }
+
+    @Test
+    fun computeMediaSpotlight_summarizesDownloadsDcimAndMediaApps() {
+        val dayMs = 24L * 60L * 60L * 1000L
+        val now = 200L * dayMs
+        val oldApk = FileEntry(
+            id = "d1", documentId = "d1", uriString = "file:///r/Download/old.apk",
+            name = "old.apk", mimeType = "application/vnd.android.package-archive",
+            sizeBytes = 500L, lastModified = now - 120L * dayMs,
+            category = FileCategory.APPS, parentFolderId = "dl", relativePath = "Download/old.apk",
+            canDelete = true,
+        )
+        val newPdf = FileEntry(
+            id = "d2", documentId = "d2", uriString = "file:///r/Download/new.pdf",
+            name = "new.pdf", mimeType = "application/pdf",
+            sizeBytes = 100L, lastModified = now - 2L * dayMs,
+            category = FileCategory.DOCUMENTS, parentFolderId = "dl", relativePath = "Download/new.pdf",
+            canDelete = true,
+        )
+        val photo = FileEntry(
+            id = "p1", documentId = "p1", uriString = "file:///r/DCIM/img.jpg",
+            name = "img.jpg", mimeType = "image/jpeg",
+            sizeBytes = 300L, lastModified = now - dayMs,
+            category = FileCategory.IMAGES, parentFolderId = "dcim", relativePath = "DCIM/img.jpg",
+            canDelete = true,
+        )
+        val waVideo = FileEntry(
+            id = "w1", documentId = "w1", uriString = "file:///r/Android/media/com.whatsapp/v.mp4",
+            name = "v.mp4", mimeType = "video/mp4",
+            sizeBytes = 900L, lastModified = now - 5L * dayMs,
+            category = FileCategory.VIDEOS, parentFolderId = "wa", relativePath = "Android/media/com.whatsapp/v.mp4",
+            canDelete = true,
+        )
+        val root = FolderNode("root", "root", "file:///r", "Phone", "", null, 0, 1800L, 0, 4, 3, 3, emptyMap(), listOf("dl", "dcim", "wa"), emptyList())
+        val dl = FolderNode("dl", "dl", "file:///r/Download", "Download", "Download", "root", 1, 600L, 2, 2, 0, 0, emptyMap(), emptyList(), listOf("d1", "d2"))
+        val dcim = FolderNode("dcim", "dcim", "file:///r/DCIM", "DCIM", "DCIM", "root", 1, 300L, 1, 1, 0, 0, emptyMap(), emptyList(), listOf("p1"))
+        val wa = FolderNode("wa", "wa", "file:///r/Android/media/com.whatsapp", "com.whatsapp", "Android/media/com.whatsapp", "root", 3, 900L, 1, 1, 0, 0, emptyMap(), emptyList(), listOf("w1"))
+
+        val scan = StorageScanResult(
+            source = ScannedSource("file:///r", "Phone", false, now, 1800L, 4),
+            rootFolderId = "root",
+            totalBytes = 1800L,
+            totalFiles = 4,
+            totalFolders = 3,
+            scannedAtMillis = now,
+            folders = mapOf("root" to root, "dl" to dl, "dcim" to dcim, "wa" to wa),
+            files = listOf(waVideo, oldApk, photo, newPdf),
+            categorySummaries = emptyList(),
+            largestFileSize = 900L,
+            insight = null,
+        )
+
+        val summary = com.example.data.SenseiToolsAnalyzer.computeMediaSpotlight(scan, now)
+        assertTrue(summary != null)
+        assertEquals(3, summary!!.items.size)
+        assertEquals("WhatsApp Media", summary.items.first().label)
+        assertEquals("wa", summary.items.first().folderId)
+        assertEquals(1, summary.oldDownloadsCount)
+        assertEquals(500L, summary.oldDownloadsBytes)
+        assertEquals(1, summary.downloadApksCount)
+        assertEquals(500L, summary.downloadApksBytes)
+        val downloadsItem = summary.items.first { it.folderPath == "Download" }
+        assertTrue(downloadsItem.detailText?.contains("older than 90d") == true)
+        assertTrue(downloadsItem.detailText?.contains("1 APK") == true)
+    }
 }

@@ -29,10 +29,12 @@ import kotlin.system.exitProcess
 class ShizukuShellService : com.example.IShellService.Stub() {
 
     companion object {
+        internal const val MAX_SCAN_DEPTH = 36
         private const val MAX_CHUNK_CHARS = 180_000
         private const val MAX_LIST_CHARS = 250_000
         private const val MAX_EXEC_STDOUT_CHARS = 300_000
         private const val MAX_EXEC_STDERR_CHARS = 8_192
+        private const val MAX_PREVIEW_ENTRIES = 4_000
 
         private val protectedExactPaths = setOf(
             "", "/", "/system", "/data", "/data/data", "/data/user", "/data/user/0",
@@ -74,6 +76,7 @@ class ShizukuShellService : com.example.IShellService.Stub() {
             val isSymlink: Boolean,
             val sizeBytes: Long,
             val lastModifiedMillis: Long,
+            val fileKey: Any? = null,
         )
 
         private fun readEntryStat(file: File): EntryStat? {
@@ -90,6 +93,7 @@ class ShizukuShellService : com.example.IShellService.Stub() {
                         isSymlink = attrs.isSymbolicLink,
                         sizeBytes = attrs.size().coerceAtLeast(0L),
                         lastModifiedMillis = attrs.lastModifiedTime().toMillis(),
+                        fileKey = attrs.fileKey(),
                     )
                 } catch (_: Exception) {
                     null
@@ -165,10 +169,10 @@ class ShizukuShellService : com.example.IShellService.Stub() {
 
     private class ScanCursor(
         rootDir: File,
-        val maxDepth: Int = 36,
+        val maxDepth: Int = MAX_SCAN_DEPTH,
     ) {
         val dirStack = ArrayDeque<Pair<File, Int>>()
-        val visitedCanonical = HashSet<String>(1024)
+        val visitedKeys = HashSet<Any>(1024)
         var pendingFiles: Iterator<EntryPayload> = emptyList<EntryPayload>().iterator()
 
         init {
@@ -373,34 +377,118 @@ class ShizukuShellService : com.example.IShellService.Stub() {
         }
     }
 
+    private fun resolveDirVisitKey(dir: File, stat: EntryStat?, depth: Int): Any {
+        if (stat?.fileKey != null) return stat.fileKey
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || depth == 0 || stat?.isSymlink == true) {
+            return defaultCanonicalResolver(dir.absolutePath) ?: dir.absolutePath
+        }
+        return defaultCanonicalResolver(dir.absolutePath) ?: dir.absolutePath
+    }
+
+    private fun forEachChildFile(dir: File, action: (File) -> Unit): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return try {
+                Files.newDirectoryStream(dir.toPath()).use { stream ->
+                    for (entry in stream) {
+                        action(entry.toFile())
+                    }
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+        val children = try {
+            dir.listFiles()
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        for (c in children) action(c)
+        return true
+    }
+
     private fun computeDirectoryBytes(root: File): Long {
         val rootStat = readEntryStat(root) ?: return 0L
         if (rootStat.isRegularFile) return rootStat.sizeBytes
         if (!rootStat.isDirectory) return 0L
-        val stack = ArrayDeque<File>()
-        val visited = HashSet<String>(128)
-        stack.addLast(root)
+        val stack = ArrayDeque<Pair<File, Int>>()
+        val visited = HashSet<Any>(128)
+        stack.addLast(root to 0)
         var total = 0L
         while (stack.isNotEmpty()) {
-            val dir = stack.pollLast() ?: break
-            val dirKey = dir.absolutePath
+            val (dir, depth) = stack.pollLast() ?: break
+            val dirStat = readEntryStat(dir)
+            val dirKey = resolveDirVisitKey(dir, dirStat, depth)
             if (!visited.add(dirKey)) continue
-            val children = try {
-                dir.listFiles()
-            } catch (_: Exception) {
-                null
-            } ?: continue
-            for (c in children) {
-                val stat = readEntryStat(c) ?: continue
-                if (stat.isSymlink) continue
+            val nextDepth = depth + 1
+            forEachChildFile(dir) { c ->
+                val stat = readEntryStat(c) ?: return@forEachChildFile
+                if (stat.isSymlink) return@forEachChildFile
                 if (stat.isDirectory) {
-                    stack.addLast(c)
+                    if (nextDepth <= MAX_SCAN_DEPTH) stack.addLast(c to nextDepth)
                 } else if (stat.isRegularFile) {
                     total += stat.sizeBytes
                 }
             }
         }
         return total
+    }
+
+    override fun getDirectoryPreview(path: String): String {
+        if (!isAllowedReadPath(path)) return "${ShizukuWireCodec.ERROR_PREFIX}disallowed path"
+        return try {
+            val root = File(normalizeSlashes(path))
+            val rootStat = readEntryStat(root) ?: return ""
+            if (!rootStat.isDirectory) return ""
+
+            var latestMod = rootStat.lastModifiedMillis
+            val topFiles = java.util.PriorityQueue<Pair<String, Long>>(4, compareBy { it.second })
+            val stack = ArrayDeque<Pair<File, Int>>()
+            val visited = HashSet<Any>(64)
+            stack.addLast(root to 0)
+            var visitedEntries = 0
+
+            while (stack.isNotEmpty() && visitedEntries < MAX_PREVIEW_ENTRIES) {
+                val (dir, depth) = stack.pollLast() ?: break
+                val dirStat = readEntryStat(dir)
+                val key = resolveDirVisitKey(dir, dirStat, depth)
+                if (!visited.add(key)) continue
+                if (dirStat != null && dirStat.lastModifiedMillis > latestMod) {
+                    latestMod = dirStat.lastModifiedMillis
+                }
+                val nextDepth = depth + 1
+                forEachChildFile(dir) { c ->
+                    if (visitedEntries >= MAX_PREVIEW_ENTRIES) return@forEachChildFile
+                    visitedEntries++
+                    val stat = readEntryStat(c) ?: return@forEachChildFile
+                    if (stat.isSymlink) return@forEachChildFile
+                    if (stat.lastModifiedMillis > latestMod) {
+                        latestMod = stat.lastModifiedMillis
+                    }
+                    if (stat.isDirectory) {
+                        if (nextDepth <= MAX_SCAN_DEPTH) stack.addLast(c to nextDepth)
+                    } else if (stat.isRegularFile) {
+                        val size = stat.sizeBytes
+                        if (topFiles.size < 3) {
+                            topFiles.add(c.name to size)
+                        } else if (size > (topFiles.peek()?.second ?: 0L)) {
+                            topFiles.poll()
+                            topFiles.add(c.name to size)
+                        }
+                    }
+                }
+            }
+
+            val sortedTop = topFiles.toList().sortedByDescending { it.second }
+            buildString {
+                append(ShizukuWireCodec.encodeRecord("M", latestMod.toString())).append('\n')
+                for ((name, size) in sortedTop) {
+                    append(ShizukuWireCodec.encodeRecord("F", size.toString(), name)).append('\n')
+                }
+            }
+        } catch (e: Exception) {
+            "${ShizukuWireCodec.ERROR_PREFIX}${e.message ?: e.javaClass.simpleName}"
+        }
     }
 
     override fun getDirectorySizeBytes(path: String): Long {
@@ -537,24 +625,23 @@ class ShizukuShellService : com.example.IShellService.Stub() {
                     val nextEntry = cursor.dirStack.pollLast() ?: break
                     val dir = nextEntry.first
                     val depth = nextEntry.second
-                    // Skip expensive canonicalPath on real directories (symlinks are skipped when queued).
-                    val dirStat = if (depth == 0) readEntryStat(dir) else null
-                    val dirKey = if (dirStat?.isSymlink == true || depth == 0) {
-                        try {
-                            dir.canonicalPath
-                        } catch (_: Exception) {
-                            dir.absolutePath
+                    val dirStat = readEntryStat(dir)
+                    val dirKey = resolveDirVisitKey(dir, dirStat, depth)
+                    if (!cursor.visitedKeys.add(dirKey)) continue
+
+                    val dirs = ArrayList<File>()
+                    val files = ArrayList<EntryPayload>()
+                    val nextDepth = depth + 1
+                    val readable = forEachChildFile(dir) { c ->
+                        val stat = readEntryStat(c) ?: return@forEachChildFile
+                        if (stat.isSymlink) return@forEachChildFile
+                        if (stat.isDirectory) {
+                            if (nextDepth <= cursor.maxDepth) dirs.add(c)
+                        } else if (stat.isRegularFile) {
+                            files.add(EntryPayload(c.absolutePath, stat.sizeBytes, stat.lastModifiedMillis))
                         }
-                    } else {
-                        dir.absolutePath
                     }
-                    if (!cursor.visitedCanonical.add(dirKey)) continue
-                    val children = try {
-                        dir.listFiles()
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (children == null) {
+                    if (!readable) {
                         sb.append(
                             ShizukuWireCodec.encodeRecord("U", "0", "0", dir.absolutePath)
                         ).append('\n')
@@ -567,22 +654,10 @@ class ShizukuShellService : com.example.IShellService.Stub() {
                     ).append('\n')
                     emitted++
 
-                    if (children.isNotEmpty()) {
-                        val dirs = ArrayList<File>()
-                        val files = ArrayList<EntryPayload>()
-                        val nextDepth = depth + 1
-                        for (c in children) {
-                            val stat = readEntryStat(c) ?: continue
-                            if (stat.isSymlink) continue
-                            if (stat.isDirectory) {
-                                if (nextDepth <= cursor.maxDepth) dirs.add(c)
-                            } else if (stat.isRegularFile) {
-                                files.add(EntryPayload(c.absolutePath, stat.sizeBytes, stat.lastModifiedMillis))
-                            }
-                        }
-                        for (d in dirs) {
-                            cursor.dirStack.addLast(d to nextDepth)
-                        }
+                    for (d in dirs) {
+                        cursor.dirStack.addLast(d to nextDepth)
+                    }
+                    if (files.isNotEmpty()) {
                         cursor.pendingFiles = files.iterator()
                     }
                 }

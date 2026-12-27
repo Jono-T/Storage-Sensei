@@ -19,4 +19,5 @@ interface IShellService {
     long getDirectorySizeBytes(String path) = 15;
     String listSubdirectorySizes(String parentPath) = 16;
     String listExternalCacheSizes() = 17;
+    String getDirectoryPreview(String path) = 18;
 }

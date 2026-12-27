@@ -357,4 +357,12 @@
     <!-- Treemap Dock Hint -->
     <string name="treemap_dock_idle_title">Tap any block to inspect</string>
     <string name="treemap_dock_top_fmt">Largest: %1$s (%2$s)</string>
+
+    <!-- CorpseFinder Leftover Previews -->
+    <string name="corpse_last_modified_fmt">Modified %1$s</string>
+    <string name="corpse_largest_items_label">Largest files</string>
+
+    <!-- Storage Spotlight Breakdown -->
+    <string name="spotlight_header">What\'s inside?</string>
+    <string name="spotlight_files_fmt">%1$d files</string>
 </resources>

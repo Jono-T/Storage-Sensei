@@ -352,6 +352,34 @@ object ShizukuManager {
             out
         }
 
+    data class DirectoryPreview(
+        val lastModifiedMillis: Long,
+        val largestFiles: List<Pair<String, Long>>,
+    )
+
+    suspend fun getDirectoryPreview(path: String): DirectoryPreview? = withContext(Dispatchers.IO) {
+        val svc = shellService ?: return@withContext null
+        val raw = runCatching { svc.getDirectoryPreview(path) }.getOrNull() ?: return@withContext null
+        if (raw.isBlank() || raw.startsWith(ShizukuWireCodec.ERROR_PREFIX)) return@withContext null
+        var lastMod = 0L
+        val topFiles = mutableListOf<Pair<String, Long>>()
+        for (line in raw.lineSequence()) {
+            if (line.isBlank()) continue
+            when {
+                line.startsWith("M\t") -> {
+                    val parts = ShizukuWireCodec.decodeRecord(line, 2) ?: continue
+                    lastMod = parts[1].toLongOrNull() ?: 0L
+                }
+                line.startsWith("F\t") -> {
+                    val parts = ShizukuWireCodec.decodeRecord(line, 3) ?: continue
+                    val bytes = parts[1].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                    topFiles.add(parts[2] to bytes)
+                }
+            }
+        }
+        DirectoryPreview(lastModifiedMillis = lastMod, largestFiles = topFiles)
+    }
+
     suspend fun listExternalCacheSizes(): Map<String, Long>? = withContext(Dispatchers.IO) {
         val svc = shellService ?: return@withContext null
         val raw = runCatching { svc.listExternalCacheSizes() }.getOrNull() ?: return@withContext null

@@ -13,10 +13,15 @@ import android.os.StatFs
 import android.os.storage.StorageManager
 import com.example.shizuku.ShizukuManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 import kotlin.coroutines.coroutineContext
 
@@ -54,6 +59,8 @@ data class CorpseEntry(
     val sizeBytes: Long,
     val isShizukuPath: Boolean,
     val safUriString: String? = null,
+    val lastModifiedMillis: Long = 0L,
+    val largestChildren: List<Pair<String, Long>> = emptyList(),
 )
 
 sealed interface CorpseScanOutcome {
@@ -71,6 +78,7 @@ enum class JunkType(val label: String) {
     BACKUP_FILE("Old Backups"),
     LEFTOVER_APK("Installer APKs"),
     LOST_DIR("LOST.DIR"),
+    ZERO_BYTE_FILE("Zero-byte Files"),
 }
 
 data class JunkItem(
@@ -138,6 +146,25 @@ data class InstalledAppInfo(
 ) {
     val totalBytes: Long get() = codeBytes + dataBytes + cacheBytes
 }
+
+// ---------- Media & Folder Spotlight ("What's inside?") ----------
+
+data class SpotlightFolderStat(
+    val label: String,
+    val folderPath: String,
+    val folderId: String?,
+    val totalBytes: Long,
+    val fileCount: Int,
+    val detailText: String? = null,
+)
+
+data class MediaSpotlightSummary(
+    val items: List<SpotlightFolderStat>,
+    val oldDownloadsCount: Int,
+    val oldDownloadsBytes: Long,
+    val downloadApksCount: Int,
+    val downloadApksBytes: Long,
+)
 
 object SenseiToolsAnalyzer {
 
@@ -367,7 +394,9 @@ object SenseiToolsAnalyzer {
             coroutineContext.ensureActive()
             val subdirs = ShizukuManager.listSubdirectorySizes(dirPath) ?: continue
             for ((pkg, path, bytes) in subdirs) {
+                coroutineContext.ensureActive()
                 if (isOrphanPackageCandidate(pkg, installed)) {
+                    val preview = ShizukuManager.getDirectoryPreview(path)
                     corpses.add(
                         CorpseEntry(
                             id = "shz:$path",
@@ -376,6 +405,8 @@ object SenseiToolsAnalyzer {
                             locationType = label,
                             sizeBytes = bytes,
                             isShizukuPath = true,
+                            lastModifiedMillis = preview?.lastModifiedMillis ?: 0L,
+                            largestChildren = preview?.largestFiles.orEmpty(),
                         )
                     )
                 }
@@ -449,6 +480,8 @@ object SenseiToolsAnalyzer {
         var filesCapped = false
         var dirsCapped = false
         var emptyCapped = false
+        var zeroByteAdded = 0
+        val maxZeroByteFiles = 120
 
         // Fast path: reuse already-indexed full scan or SAF tree first
         if (safResult != null) {
@@ -457,7 +490,13 @@ object SenseiToolsAnalyzer {
             for (file in safResult.files) {
                 val pathKey = if (isDirectOrShizuku) file.id else file.relativePath
                 val type = classifyJunkType(file.name, isDir = false)
+                    ?: if (isZeroByteJunkCandidate(file.name, file.sizeBytes, pathKey)) {
+                        if (zeroByteAdded < maxZeroByteFiles) JunkType.ZERO_BYTE_FILE else null
+                    } else {
+                        null
+                    }
                 if (type != null && seenPaths.add(pathKey)) {
+                    if (type == JunkType.ZERO_BYTE_FILE) zeroByteAdded++
                     items.add(
                         JunkItem(
                             id = if (hasFullShizukuScan) "shz:${file.id}" else "saf:${file.id}",
@@ -543,8 +582,27 @@ object SenseiToolsAnalyzer {
                     } else if (kind == "F") {
                         val name = path.substringAfterLast('/')
                         val type = classifyJunkType(name, isDir = false)
+                            ?: if (isZeroByteJunkCandidate(name, size, path) && zeroByteAdded < maxZeroByteFiles) {
+                                JunkType.ZERO_BYTE_FILE
+                            } else {
+                                null
+                            }
                         if (type != null) {
-                            if (fileJunkCount < MAX_JUNK_FILES) {
+                            if (type == JunkType.ZERO_BYTE_FILE) {
+                                if (seenPaths.add(path)) {
+                                    zeroByteAdded++
+                                    items.add(
+                                        JunkItem(
+                                            id = "shz:$path",
+                                            name = name,
+                                            path = path,
+                                            sizeBytes = size,
+                                            type = type,
+                                            isShizukuPath = true,
+                                        )
+                                    )
+                                }
+                            } else if (fileJunkCount < MAX_JUNK_FILES) {
                                 if (seenPaths.add(path)) {
                                     fileJunkCount++
                                     items.add(
@@ -645,12 +703,21 @@ object SenseiToolsAnalyzer {
         }
     }
 
+    internal fun isZeroByteJunkCandidate(name: String, sizeBytes: Long, path: String): Boolean {
+        if (sizeBytes != 0L) return false
+        if (name.startsWith('.')) return false // preserve .nomedia and hidden marker files
+        if (path.contains("/Android/", ignoreCase = true)) return false
+        return true
+    }
+
     /**
-     * Potentially user-valuable items (.apk/.xapk/.apks installers and .bak/.old/.chk backups)
-     * default to UNCHECKED in the review screen so users must opt in before deleting them.
+     * Potentially user-valuable items (.apk/.xapk/.apks installers, .bak/.old/.chk backups,
+     * and zero-byte marker candidates) default to UNCHECKED so users must opt in before deleting.
      */
     internal fun isDefaultSelectedJunk(type: JunkType): Boolean {
-        return type != JunkType.LEFTOVER_APK && type != JunkType.BACKUP_FILE
+        return type != JunkType.LEFTOVER_APK &&
+            type != JunkType.BACKUP_FILE &&
+            type != JunkType.ZERO_BYTE_FILE
     }
 
     // ---------- AppCleaner ----------
@@ -732,6 +799,11 @@ object SenseiToolsAnalyzer {
     }
 
     internal const val PARTIAL_HASH_BYTES = 65_536
+    private const val PARTIAL_HALF_BYTES = 32_768
+    private const val FULL_HASH_BUFFER_BYTES = 131_072 // 128 KB
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val hashDispatcher = Dispatchers.IO.limitedParallelism(2)
 
     suspend fun findDuplicates(
         context: Context,
@@ -749,68 +821,102 @@ object SenseiToolsAnalyzer {
         if (sizeGroups.isEmpty()) return@withContext DuplicateScanOutcome(emptyList())
 
         val totalCandidates = sizeGroups.values.sumOf { it.size }
-        var processed = 0
+        val processedCounter = java.util.concurrent.atomic.AtomicInteger(0)
         onProgress(0, totalCandidates)
 
         val resolver = context.contentResolver
         val finalGroups = mutableListOf<DuplicateGroup>()
-        val skippedIds = HashSet<String>()
-        val skippedShizukuIds = HashSet<String>()
-        val ctx = coroutineContext
-        val ensureStillActive: () -> Unit = { ctx.ensureActive() }
-        val reusableDigest = MessageDigest.getInstance("SHA-256")
-        val reusableBuffer = ByteArray(16_384)
+        val skippedIds = java.util.Collections.synchronizedSet(HashSet<String>())
+        val skippedShizukuIds = java.util.Collections.synchronizedSet(HashSet<String>())
+
+        // Reuse one SHA-256 digest + 128 KB buffer per worker thread without contention.
+        val threadDigest = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+        val threadBuffer = ThreadLocal.withInitial { ByteArray(FULL_HASH_BUFFER_BYTES) }
+
+        suspend fun hashCandidatesParallel(
+            candidates: List<FileEntry>,
+            hashFn: (FileEntry, MessageDigest, ByteArray, () -> Unit) -> String?,
+            trackProgress: Boolean,
+        ): Map<String?, List<FileEntry>> = coroutineScope {
+            val ctx = coroutineContext
+            val checkCancel: () -> Unit = { ctx.ensureActive() }
+            candidates.map { file ->
+                async(hashDispatcher) {
+                    val digest = threadDigest.get()!!
+                    val buf = threadBuffer.get()!!
+                    val hash = hashFn(file, digest, buf, checkCancel)
+                    if (trackProgress) {
+                        val done = processedCounter.incrementAndGet()
+                        if (done % 8 == 0 || done == totalCandidates) {
+                            onProgress(done, totalCandidates)
+                        }
+                    }
+                    file to hash
+                }
+            }.awaitAll().groupBy({ it.second }, { it.first })
+        }
 
         for ((size, candidates) in sizeGroups) {
             coroutineContext.ensureActive()
-            // Pass 2: fast partial hash of first 64 KB (already hashes entire file when size <= 64 KB)
-            val partialGroups = candidates.groupBy { file ->
-                processed++
-                if (processed % 8 == 0 || processed == totalCandidates) {
-                    onProgress(processed, totalCandidates)
-                }
-                val isShizukuUri = file.uriString.startsWith("shizuku://")
-                val hash = if (isShizukuUri) {
-                    null
-                } else {
-                    hashStreamPrefix(
-                        resolver = resolver,
-                        uriString = file.uriString,
-                        limitBytes = PARTIAL_HASH_BYTES,
-                        digest = reusableDigest,
-                        buf = reusableBuffer,
-                        onCheckCancelled = ensureStillActive,
-                    )
-                }
-                if (hash == null) {
-                    skippedIds.add(file.id)
-                    if (isShizukuUri) skippedShizukuIds.add(file.id)
-                }
-                hash
-            }.filterKeys { it != null }.filterValues { it.size >= 2 }
+            // Pass 2: fast head+tail (32 KB + 32 KB) fingerprint for >64 KB file:// entries;
+            // full read once for <=64 KB entries (reused directly in pass 3).
+            val partialGroups = hashCandidatesParallel(
+                candidates = candidates,
+                trackProgress = true,
+                hashFn = { file, digest, buf, checkCancel ->
+                    val isShizukuUri = file.uriString.startsWith("shizuku://")
+                    val hash = if (isShizukuUri) {
+                        null
+                    } else if (size > PARTIAL_HASH_BYTES.toLong()) {
+                        hashHeadAndTail(
+                            resolver = resolver,
+                            uriString = file.uriString,
+                            fileSize = size,
+                            digest = digest,
+                            buf = buf,
+                            onCheckCancelled = checkCancel,
+                        )
+                    } else {
+                        hashStreamPrefix(
+                            resolver = resolver,
+                            uriString = file.uriString,
+                            limitBytes = PARTIAL_HASH_BYTES,
+                            digest = digest,
+                            buf = buf,
+                            onCheckCancelled = checkCancel,
+                        )
+                    }
+                    if (hash == null) {
+                        skippedIds.add(file.id)
+                        if (isShizukuUri) skippedShizukuIds.add(file.id)
+                    }
+                    hash
+                },
+            ).filterKeys { it != null }.filterValues { it.size >= 2 }
 
-            // Pass 3: full SHA-256 only for files > 64 KB matching both size & first 64 KB
+            // Pass 3: full SHA-256 (128 KB buffer) only for files >64 KB matching size + head/tail
             for ((partialHash, partialMatches) in partialGroups) {
                 coroutineContext.ensureActive()
                 if (partialHash == null) continue
                 if (size <= PARTIAL_HASH_BYTES.toLong()) {
-                    // Pass 2 already hashed the complete file — reuse partialHash directly
                     finalGroups.add(DuplicateGroup(hashKey = partialHash, sizeBytes = size, files = partialMatches))
                 } else {
-                    val fullGroups = partialMatches.groupBy { file ->
-                        val hash = hashStreamPrefix(
-                            resolver = resolver,
-                            uriString = file.uriString,
-                            limitBytes = -1,
-                            digest = reusableDigest,
-                            buf = reusableBuffer,
-                            onCheckCancelled = ensureStillActive,
-                        )
-                        if (hash == null) {
-                            skippedIds.add(file.id)
-                        }
-                        hash
-                    }.filterKeys { it != null }.filterValues { it.size >= 2 }
+                    val fullGroups = hashCandidatesParallel(
+                        candidates = partialMatches,
+                        trackProgress = false,
+                        hashFn = { file, digest, buf, checkCancel ->
+                            val hash = hashStreamPrefix(
+                                resolver = resolver,
+                                uriString = file.uriString,
+                                limitBytes = -1,
+                                digest = digest,
+                                buf = buf,
+                                onCheckCancelled = checkCancel,
+                            )
+                            if (hash == null) skippedIds.add(file.id)
+                            hash
+                        },
+                    ).filterKeys { it != null }.filterValues { it.size >= 2 }
 
                     for ((hash, dupes) in fullGroups) {
                         if (hash != null) {
@@ -826,6 +932,55 @@ object SenseiToolsAnalyzer {
             skippedCount = skippedIds.size,
             skippedShizukuCount = skippedShizukuIds.size,
         )
+    }
+
+    /**
+     * Reads first 32 KB + last 32 KB for local `file://` files to quickly eliminate same-header
+     * videos/downloads before full SHA-256. Falls back to first 64 KB for non-seekable SAF streams.
+     */
+    private fun hashHeadAndTail(
+        resolver: android.content.ContentResolver,
+        uriString: String,
+        fileSize: Long,
+        digest: MessageDigest,
+        buf: ByteArray,
+        onCheckCancelled: () -> Unit,
+    ): String? {
+        val parsed = Uri.parse(uriString)
+        if (parsed.scheme == "file") {
+            val path = parsed.path ?: return null
+            return try {
+                digest.reset()
+                RandomAccessFile(path, "r").use { raf ->
+                    // Head 32 KB
+                    var rem = PARTIAL_HALF_BYTES
+                    while (rem > 0) {
+                        onCheckCancelled()
+                        val read = raf.read(buf, 0, minOf(buf.size, rem))
+                        if (read <= 0) break
+                        digest.update(buf, 0, read)
+                        rem -= read
+                    }
+                    // Tail 32 KB
+                    val tailStart = (fileSize - PARTIAL_HALF_BYTES).coerceAtLeast(PARTIAL_HALF_BYTES.toLong())
+                    raf.seek(tailStart)
+                    rem = PARTIAL_HALF_BYTES
+                    while (rem > 0) {
+                        onCheckCancelled()
+                        val read = raf.read(buf, 0, minOf(buf.size, rem))
+                        if (read <= 0) break
+                        digest.update(buf, 0, read)
+                        rem -= read
+                    }
+                }
+                bytesToHex(digest.digest())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return hashStreamPrefix(resolver, uriString, PARTIAL_HASH_BYTES, digest, buf, onCheckCancelled)
     }
 
     private fun hashStreamPrefix(
@@ -861,6 +1016,124 @@ object SenseiToolsAnalyzer {
         } catch (_: Throwable) {
             null
         }
+    }
+
+    // ---------- Media & App Spotlight ----------
+
+    internal fun computeMediaSpotlight(
+        result: StorageScanResult,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): MediaSpotlightSummary? {
+        if (result.files.isEmpty()) return null
+        val ninetyDaysMs = 90L * 24L * 60L * 60L * 1000L
+        var downloadBytes = 0L
+        var downloadCount = 0
+        var oldDownloadBytes = 0L
+        var oldDownloadCount = 0
+        var apkBytes = 0L
+        var apkCount = 0
+        var dcimBytes = 0L
+        var dcimCount = 0
+        val mediaAppBytes = HashMap<String, Long>()
+        val mediaAppCounts = HashMap<String, Int>()
+        val mediaFolderIds = HashMap<String, String>()
+
+        fun findFolderIdByRelPath(targetRel: String): String? {
+            return result.folders.values.firstOrNull {
+                it.relativePath.equals(targetRel, ignoreCase = true)
+            }?.id
+        }
+
+        for (file in result.files) {
+            val rel = file.relativePath
+            when {
+                rel.startsWith("Download/", ignoreCase = true) -> {
+                    downloadBytes += file.sizeBytes
+                    downloadCount++
+                    if (file.lastModified > 0L && nowMillis - file.lastModified > ninetyDaysMs) {
+                        oldDownloadBytes += file.sizeBytes
+                        oldDownloadCount++
+                    }
+                    val ext = FormatUtils.fileExtension(file.name)
+                    if (ext == "apk" || ext == "xapk" || ext == "apks") {
+                        apkBytes += file.sizeBytes
+                        apkCount++
+                    }
+                }
+                rel.startsWith("DCIM/", ignoreCase = true) -> {
+                    dcimBytes += file.sizeBytes
+                    dcimCount++
+                }
+                rel.startsWith("Android/media/", ignoreCase = true) -> {
+                    val rest = rel.substring("Android/media/".length)
+                    val pkg = rest.substringBefore('/', "")
+                    if (pkg.isNotEmpty()) {
+                        mediaAppBytes[pkg] = (mediaAppBytes[pkg] ?: 0L) + file.sizeBytes
+                        mediaAppCounts[pkg] = (mediaAppCounts[pkg] ?: 0) + 1
+                        if (!mediaFolderIds.containsKey(pkg)) {
+                            mediaFolderIds[pkg] = "Android/media/$pkg"
+                        }
+                    }
+                }
+            }
+        }
+
+        val items = mutableListOf<SpotlightFolderStat>()
+        if (downloadCount > 0) {
+            val detail = buildList {
+                if (oldDownloadCount > 0) add("$oldDownloadCount older than 90d (${FormatUtils.formatBytes(oldDownloadBytes)})")
+                if (apkCount > 0) add("$apkCount APK${if (apkCount == 1) "" else "s"} (${FormatUtils.formatBytes(apkBytes)})")
+            }.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+            items.add(
+                SpotlightFolderStat(
+                    label = "Downloads",
+                    folderPath = "Download",
+                    folderId = findFolderIdByRelPath("Download"),
+                    totalBytes = downloadBytes,
+                    fileCount = downloadCount,
+                    detailText = detail,
+                )
+            )
+        }
+        if (dcimCount > 0) {
+            items.add(
+                SpotlightFolderStat(
+                    label = "Camera (DCIM)",
+                    folderPath = "DCIM",
+                    folderId = findFolderIdByRelPath("DCIM"),
+                    totalBytes = dcimBytes,
+                    fileCount = dcimCount,
+                )
+            )
+        }
+        val topMedia = mediaAppBytes.entries.sortedByDescending { it.value }.take(3)
+        for ((pkg, bytes) in topMedia) {
+            val relPath = mediaFolderIds[pkg] ?: "Android/media/$pkg"
+            val friendly = when {
+                pkg.contains("whatsapp", ignoreCase = true) -> "WhatsApp Media"
+                pkg.contains("telegram", ignoreCase = true) -> "Telegram Media"
+                pkg.contains("instagram", ignoreCase = true) -> "Instagram Media"
+                else -> pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() } + " Media"
+            }
+            items.add(
+                SpotlightFolderStat(
+                    label = friendly,
+                    folderPath = relPath,
+                    folderId = findFolderIdByRelPath(relPath),
+                    totalBytes = bytes,
+                    fileCount = mediaAppCounts[pkg] ?: 0,
+                    detailText = pkg,
+                )
+            )
+        }
+        if (items.isEmpty()) return null
+        return MediaSpotlightSummary(
+            items = items.sortedByDescending { it.totalBytes },
+            oldDownloadsCount = oldDownloadCount,
+            oldDownloadsBytes = oldDownloadBytes,
+            downloadApksCount = apkCount,
+            downloadApksBytes = apkBytes,
+        )
     }
 
     // ---------- AppControl ----------
