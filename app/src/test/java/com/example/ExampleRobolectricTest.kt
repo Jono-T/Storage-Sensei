@@ -109,4 +109,54 @@ class ExampleRobolectricTest {
     assertEquals("file:///storage/emulated/0/Download/clip.mp4", restored.files.first().uriString)
     assertEquals(root.id, restored.folders[sub.id]?.parentId)
   }
+
+  @Test
+  fun snapshotV3_rejectsOutOfBoundsMimeCount() {
+    val baos = ByteArrayOutputStream()
+    val header = java.io.DataOutputStream(baos)
+    header.writeInt(0x534E5331) // SNAPSHOT_MAGIC
+    header.writeInt(3) // SNAPSHOT_VERSION
+    header.flush()
+    java.io.DataOutputStream(java.util.zip.DeflaterOutputStream(baos)).use { out ->
+      fun writeUtf8(s: String) {
+        val b = s.toByteArray(Charsets.UTF_8)
+        out.writeInt(b.size)
+        out.write(b)
+      }
+      writeUtf8("file:///r")
+      writeUtf8("root")
+      out.writeBoolean(false)
+      out.writeLong(0L)
+      out.writeLong(0L)
+      out.writeInt(0)
+      writeUtf8("root")
+      out.writeLong(0L)
+      out.writeInt(0)
+      out.writeInt(Int.MAX_VALUE) // corrupt mimeCount
+    }
+    var threw = false
+    try {
+      StoragePersistence.readSnapshotFromStream(ByteArrayInputStream(baos.toByteArray()))
+    } catch (_: IllegalArgumentException) {
+      threw = true
+    }
+    assertTrue("Expected corrupt mimeCount to throw IllegalArgumentException", threw)
+  }
+
+  @Test
+  fun parseHistoryJson_skipsMalformedEntryAndKeepsValidEntries() {
+    val raw = """
+      [
+        {"ts": 1000, "total": 100, "used": 40, "free": 60, "apps": 20, "user": 15, "system": 5},
+        "corrupt-entry",
+        {"ts": 2000, "total": 100, "used": 55, "free": 45, "apps": 25, "user": 20, "system": 10, "topApps": ["bad", {"pkg":"com.a","label":"A","bytes":25}]}
+      ]
+    """.trimIndent()
+    val parsed = StoragePersistence.parseHistoryJson(raw)
+    assertEquals(2, parsed.size)
+    assertEquals(1000L, parsed[0].timestampMillis)
+    assertEquals(2000L, parsed[1].timestampMillis)
+    assertEquals(1, parsed[1].topApps.size)
+    assertEquals("com.a", parsed[1].topApps.first().packageName)
+  }
 }

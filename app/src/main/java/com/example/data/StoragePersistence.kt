@@ -1,7 +1,11 @@
 package com.example.data
 
 import android.content.Context
+import android.net.Uri
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -10,9 +14,11 @@ import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
-import android.net.Uri
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.zip.Deflater
 import java.util.zip.DeflaterOutputStream
@@ -59,6 +65,9 @@ object StoragePersistence {
     private const val SNAPSHOT_MAGIC = 0x534E5331 // "SNS1"
     private const val SNAPSHOT_VERSION = 3
     private const val MAX_UTF8_STRING_BYTES = 8 * 1024 * 1024
+    private const val MAX_MIME_ENTRIES = 10_000
+    private const val MAX_FOLDER_ENTRIES = 500_000
+    private const val MAX_FILE_ENTRIES = 2_000_000
     private const val FLAG_CAN_DELETE = 1
     private const val FLAG_SAME_DOC_ID = 2
     private const val FLAG_DERIVED_REL_PATH = 4
@@ -68,6 +77,47 @@ object StoragePersistence {
     private const val MAX_HISTORY_ENTRIES = 120
     private const val HISTORY_RETENTION_MS = 90L * 24L * 60L * 60L * 1000L
     private const val MIN_HISTORY_INTERVAL_MS = 6L * 60L * 60L * 1000L // record at most every 6h unless bytes shift sharply
+
+    private val snapshotMutex = Mutex()
+    private val historyMutex = Mutex()
+
+    private fun atomicReplaceFile(tmp: File, target: File): Boolean {
+        val moved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+                true
+            } catch (_: AtomicMoveNotSupportedException) {
+                runCatching {
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    true
+                }.getOrDefault(false)
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            tmp.renameTo(target)
+        }
+        if (!moved) {
+            runCatching { tmp.delete() }
+        }
+        return moved
+    }
+
+    private fun writeTextAtomically(target: File, text: String): Boolean {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        return runCatching {
+            tmp.writeText(text)
+            atomicReplaceFile(tmp, target)
+        }.onFailure {
+            runCatching { tmp.delete() }
+        }.getOrDefault(false)
+    }
 
     private fun snapshotFile(context: Context, treeUri: String): File {
         val dir = File(context.filesDir, SNAPSHOT_DIR).apply { mkdirs() }
@@ -94,15 +144,18 @@ object StoragePersistence {
     }
 
     suspend fun saveSnapshot(context: Context, result: StorageScanResult) = withContext(Dispatchers.IO) {
-        runCatching {
-            val target = snapshotFile(context, result.source.treeUri)
-            val tmp = File(target.parentFile, "${target.name}.tmp")
-            FileOutputStream(tmp).use { fos ->
-                writeSnapshotToStream(fos, result)
+        snapshotMutex.withLock {
+            runCatching {
+                val target = snapshotFile(context, result.source.treeUri)
+                val tmp = File(target.parentFile, "${target.name}.tmp")
+                FileOutputStream(tmp).use { fos ->
+                    writeSnapshotToStream(fos, result)
+                }
+                if (atomicReplaceFile(tmp, target)) {
+                    val marker = File(context.filesDir, "$SNAPSHOT_DIR/$LAST_ACTIVE_FILE")
+                    writeTextAtomically(marker, result.source.treeUri)
+                }
             }
-            if (target.exists()) target.delete()
-            tmp.renameTo(target)
-            File(context.filesDir, "$SNAPSHOT_DIR/$LAST_ACTIVE_FILE").writeText(result.source.treeUri)
         }
     }
 
@@ -246,10 +299,12 @@ object StoragePersistence {
             val scannedAtMillis = input.readLong()
             val skippedCount = input.readInt()
 
-            val mimeCount = input.readInt().coerceAtLeast(0)
+            val mimeCount = input.readInt()
+            require(mimeCount in 0..MAX_MIME_ENTRIES) { "Invalid MIME count: $mimeCount" }
             val mimeTable = Array(mimeCount) { input.readUtf8() }
 
-            val folderCount = input.readInt().coerceAtLeast(0)
+            val folderCount = input.readInt()
+            require(folderCount in 0..MAX_FOLDER_ENTRIES) { "Invalid folder count: $folderCount" }
             val folderIds = Array(folderCount) { "" }
             val folderParentIdx = IntArray(folderCount)
             val folderRaw = ArrayList<FolderNode>(folderCount)
@@ -268,10 +323,12 @@ object StoragePersistence {
                 val directFolders = input.readInt()
                 val recFolders = input.readInt()
                 val isReadable = input.readBoolean()
-                val catMapCount = input.readInt().coerceAtLeast(0)
+                val catMapCount = input.readInt()
+                require(catMapCount in 0..categories.size) { "Invalid category map count: $catMapCount" }
                 val catMap = HashMap<FileCategory, Long>(catMapCount)
                 repeat(catMapCount) {
-                    val cIdx = input.readByte().toInt().coerceIn(0, categories.lastIndex)
+                    val cIdx = input.readUnsignedByte()
+                    require(cIdx in categories.indices) { "Invalid folder category ordinal: $cIdx" }
                     catMap[categories[cIdx]] = input.readLong()
                 }
                 folderIds[i] = id
@@ -302,7 +359,8 @@ object StoragePersistence {
             val isDirectSource = source.treeUri.startsWith("file://") ||
                 source.treeUri.startsWith("shizuku://")
 
-            val fileCount = input.readInt().coerceAtLeast(0)
+            val fileCount = input.readInt()
+            require(fileCount in 0..MAX_FILE_ENTRIES) { "Invalid file count: $fileCount" }
             val files = ArrayList<FileEntry>(fileCount)
             val childFilesByFolderIdx = HashMap<Int, MutableList<String>>(folderCount)
             repeat(fileCount) {
@@ -319,7 +377,8 @@ object StoragePersistence {
                 val mime = if (mimeIdx in mimeTable.indices) mimeTable[mimeIdx] else "application/octet-stream"
                 val size = input.readLong()
                 val mod = input.readLong()
-                val catIdx = input.readByte().toInt().coerceIn(0, categories.lastIndex)
+                val catIdx = input.readUnsignedByte()
+                require(catIdx in categories.indices) { "Invalid file category ordinal: $catIdx" }
                 val parentIdx = input.readInt()
                 val parentId = if (parentIdx in folderIds.indices) folderIds[parentIdx] else input.readUtf8()
                 val relPath = if ((flags and FLAG_DERIVED_REL_PATH) != 0) {
@@ -391,12 +450,14 @@ object StoragePersistence {
     }
 
     suspend fun deleteSnapshot(context: Context, treeUri: String) = withContext(Dispatchers.IO) {
-        runCatching {
-            val file = snapshotFile(context, treeUri)
-            if (file.exists()) file.delete()
-            val marker = File(context.filesDir, "$SNAPSHOT_DIR/$LAST_ACTIVE_FILE")
-            if (marker.exists() && marker.readText().trim() == treeUri) {
-                marker.delete()
+        snapshotMutex.withLock {
+            runCatching {
+                val file = snapshotFile(context, treeUri)
+                if (file.exists()) file.delete()
+                val marker = File(context.filesDir, "$SNAPSHOT_DIR/$LAST_ACTIVE_FILE")
+                if (marker.exists() && marker.readText().trim() == treeUri) {
+                    marker.delete()
+                }
             }
         }
     }
@@ -404,13 +465,17 @@ object StoragePersistence {
     // ---------- Storage Growth History ----------
 
     suspend fun loadHistory(context: Context): List<StorageHistoryEntry> = withContext(Dispatchers.IO) {
-        val file = File(context.filesDir, HISTORY_FILE)
-        if (!file.exists()) return@withContext emptyList()
-        runCatching {
-            val arr = JSONArray(file.readText())
-            val categories = FileCategory.entries
-            buildList(arr.length()) {
-                for (i in 0 until arr.length()) {
+        historyMutex.withLock {
+            loadHistoryUnlocked(context)
+        }
+    }
+
+    internal fun parseHistoryJson(rawJson: String): List<StorageHistoryEntry> {
+        val arr = runCatching { JSONArray(rawJson) }.getOrNull() ?: return emptyList()
+        val categories = FileCategory.entries
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val entry = runCatching {
                     val o = arr.getJSONObject(i)
                     val catObj = o.optJSONObject("categories")
                     val catMap = HashMap<FileCategory, Long>()
@@ -425,33 +490,40 @@ object StoragePersistence {
                     val apps = buildList {
                         if (appsArr != null) {
                             for (j in 0 until appsArr.length()) {
-                                val ao = appsArr.getJSONObject(j)
-                                add(
-                                    StorageHistoryApp(
-                                        packageName = ao.optString("pkg"),
-                                        label = ao.optString("label"),
-                                        bytes = ao.optLong("bytes", 0L),
+                                runCatching {
+                                    val ao = appsArr.getJSONObject(j)
+                                    add(
+                                        StorageHistoryApp(
+                                            packageName = ao.optString("pkg"),
+                                            label = ao.optString("label"),
+                                            bytes = ao.optLong("bytes", 0L),
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
                     }
-                    add(
-                        StorageHistoryEntry(
-                            timestampMillis = o.optLong("ts", 0L),
-                            totalBytes = o.optLong("total", 0L),
-                            usedBytes = o.optLong("used", 0L),
-                            freeBytes = o.optLong("free", 0L),
-                            appsBytes = o.optLong("apps", 0L),
-                            userFilesBytes = o.optLong("user", 0L),
-                            systemDataBytes = o.optLong("system", 0L),
-                            categoryBytes = catMap,
-                            topApps = apps,
-                        )
+                    StorageHistoryEntry(
+                        timestampMillis = o.optLong("ts", 0L),
+                        totalBytes = o.optLong("total", 0L),
+                        usedBytes = o.optLong("used", 0L),
+                        freeBytes = o.optLong("free", 0L),
+                        appsBytes = o.optLong("apps", 0L),
+                        userFilesBytes = o.optLong("user", 0L),
+                        systemDataBytes = o.optLong("system", 0L),
+                        categoryBytes = catMap,
+                        topApps = apps,
                     )
-                }
-            }.sortedBy { it.timestampMillis }
-        }.getOrDefault(emptyList())
+                }.getOrNull()
+                if (entry != null) add(entry)
+            }
+        }.sortedBy { it.timestampMillis }
+    }
+
+    private fun loadHistoryUnlocked(context: Context): List<StorageHistoryEntry> {
+        val file = File(context.filesDir, HISTORY_FILE)
+        if (!file.exists()) return emptyList()
+        return runCatching { parseHistoryJson(file.readText()) }.getOrDefault(emptyList())
     }
 
     suspend fun recordHistoryPoint(
@@ -461,94 +533,93 @@ object StoragePersistence {
         apps: List<InstalledAppInfo>,
         force: Boolean = false,
     ): List<StorageHistoryEntry> = withContext(Dispatchers.IO) {
-        if (breakdown.totalBytes <= 0L) return@withContext loadHistory(context)
-        val now = System.currentTimeMillis()
-        val existing = loadHistory(context)
-            .filter { now - it.timestampMillis <= HISTORY_RETENTION_MS }
-            .toMutableList()
+        historyMutex.withLock {
+            val loaded = loadHistoryUnlocked(context)
+            if (breakdown.totalBytes <= 0L) return@withLock loaded
+            val now = System.currentTimeMillis()
+            val existing = loaded
+                .filter { now - it.timestampMillis <= HISTORY_RETENTION_MS }
+                .toMutableList()
 
-        val last = existing.lastOrNull()
-        val significantChange = last != null &&
-            kotlin.math.abs(breakdown.usedBytes - last.usedBytes) >= 50L * 1024L * 1024L
-        if (!force && last != null && now - last.timestampMillis < MIN_HISTORY_INTERVAL_MS && !significantChange) {
-            return@withContext existing
-        }
-
-        val catMap = scanResult?.categorySummaries?.associate { it.category to it.totalBytes }.orEmpty()
-        val topApps = apps.filter { it.totalBytes > 0L }
-            .sortedByDescending { it.totalBytes }
-            .take(8)
-            .map { StorageHistoryApp(it.packageName, it.appLabel, it.totalBytes) }
-
-        val entry = StorageHistoryEntry(
-            timestampMillis = now,
-            totalBytes = breakdown.totalBytes,
-            usedBytes = breakdown.usedBytes,
-            freeBytes = breakdown.freeBytes,
-            appsBytes = breakdown.appsBytes,
-            userFilesBytes = breakdown.userFilesBytes,
-            systemDataBytes = breakdown.systemDataBytes,
-            categoryBytes = catMap,
-            topApps = topApps,
-        )
-        // Replace latest if recorded within the same hour to avoid noisy duplicates.
-        if (last != null && now - last.timestampMillis < 60L * 60L * 1000L) {
-            existing[existing.lastIndex] = entry
-        } else {
-            existing.add(entry)
-        }
-        val trimmed = if (existing.size > MAX_HISTORY_ENTRIES) {
-            existing.takeLast(MAX_HISTORY_ENTRIES)
-        } else {
-            existing
-        }
-
-        runCatching {
-            val arr = JSONArray()
-            for (h in trimmed) {
-                arr.put(
-                    JSONObject().apply {
-                        put("ts", h.timestampMillis)
-                        put("total", h.totalBytes)
-                        put("used", h.usedBytes)
-                        put("free", h.freeBytes)
-                        put("apps", h.appsBytes)
-                        put("user", h.userFilesBytes)
-                        put("system", h.systemDataBytes)
-                        if (h.categoryBytes.isNotEmpty()) {
-                            put(
-                                "categories",
-                                JSONObject().apply {
-                                    for ((cat, b) in h.categoryBytes) put(cat.name, b)
-                                },
-                            )
-                        }
-                        if (h.topApps.isNotEmpty()) {
-                            put(
-                                "topApps",
-                                JSONArray().apply {
-                                    for (a in h.topApps) {
-                                        put(
-                                            JSONObject().apply {
-                                                put("pkg", a.packageName)
-                                                put("label", a.label)
-                                                put("bytes", a.bytes)
-                                            }
-                                        )
-                                    }
-                                },
-                            )
-                        }
-                    }
-                )
+            val last = existing.lastOrNull()
+            val significantChange = last != null &&
+                kotlin.math.abs(breakdown.usedBytes - last.usedBytes) >= 50L * 1024L * 1024L
+            if (!force && last != null && now - last.timestampMillis < MIN_HISTORY_INTERVAL_MS && !significantChange) {
+                return@withLock existing
             }
-            val target = File(context.filesDir, HISTORY_FILE)
-            val tmp = File(context.filesDir, "$HISTORY_FILE.tmp")
-            tmp.writeText(arr.toString())
-            if (target.exists()) target.delete()
-            tmp.renameTo(target)
+
+            val catMap = scanResult?.categorySummaries?.associate { it.category to it.totalBytes }.orEmpty()
+            val topApps = apps.filter { it.totalBytes > 0L }
+                .sortedByDescending { it.totalBytes }
+                .take(8)
+                .map { StorageHistoryApp(it.packageName, it.appLabel, it.totalBytes) }
+
+            val entry = StorageHistoryEntry(
+                timestampMillis = now,
+                totalBytes = breakdown.totalBytes,
+                usedBytes = breakdown.usedBytes,
+                freeBytes = breakdown.freeBytes,
+                appsBytes = breakdown.appsBytes,
+                userFilesBytes = breakdown.userFilesBytes,
+                systemDataBytes = breakdown.systemDataBytes,
+                categoryBytes = catMap,
+                topApps = topApps,
+            )
+            // Replace latest if recorded within the same hour to avoid noisy duplicates.
+            if (last != null && now - last.timestampMillis < 60L * 60L * 1000L) {
+                existing[existing.lastIndex] = entry
+            } else {
+                existing.add(entry)
+            }
+            val trimmed = if (existing.size > MAX_HISTORY_ENTRIES) {
+                existing.takeLast(MAX_HISTORY_ENTRIES)
+            } else {
+                existing
+            }
+
+            val saved = runCatching {
+                val arr = JSONArray()
+                for (h in trimmed) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("ts", h.timestampMillis)
+                            put("total", h.totalBytes)
+                            put("used", h.usedBytes)
+                            put("free", h.freeBytes)
+                            put("apps", h.appsBytes)
+                            put("user", h.userFilesBytes)
+                            put("system", h.systemDataBytes)
+                            if (h.categoryBytes.isNotEmpty()) {
+                                put(
+                                    "categories",
+                                    JSONObject().apply {
+                                        for ((cat, b) in h.categoryBytes) put(cat.name, b)
+                                    },
+                                )
+                            }
+                            if (h.topApps.isNotEmpty()) {
+                                put(
+                                    "topApps",
+                                    JSONArray().apply {
+                                        for (a in h.topApps) {
+                                            put(
+                                                JSONObject().apply {
+                                                    put("pkg", a.packageName)
+                                                    put("label", a.label)
+                                                    put("bytes", a.bytes)
+                                                }
+                                            )
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    )
+                }
+                writeTextAtomically(File(context.filesDir, HISTORY_FILE), arr.toString())
+            }.getOrDefault(false)
+            if (saved) trimmed else loaded
         }
-        trimmed
     }
 
     internal fun computeGrowthSummary(

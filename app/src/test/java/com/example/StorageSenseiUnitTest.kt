@@ -628,4 +628,35 @@ class StorageSenseiUnitTest {
         assertTrue(downloadsItem.detailText?.contains("older than 90d") == true)
         assertTrue(downloadsItem.detailText?.contains("1 APK") == true)
     }
+
+    @Test
+    fun filterInstalledCandidates_removesStaleUninstalledPackages() {
+        val analyzer = com.example.data.SenseiToolsAnalyzer
+        val candidates = listOf("com.instagram.android", "com.android.chrome", "com.removed.cache")
+        val installed = setOf("com.android.chrome", "com.other.app")
+        val filtered = analyzer.filterInstalledCandidates(
+            candidates = candidates,
+            installedSet = installed,
+            isVisibleFallback = { true },
+        )
+        assertEquals(setOf("com.android.chrome"), filtered)
+
+        val fallbackFiltered = analyzer.filterInstalledCandidates(
+            candidates = candidates,
+            installedSet = null,
+            isVisibleFallback = { it == "com.android.chrome" },
+        )
+        assertEquals(setOf("com.android.chrome"), fallbackFiltered)
+    }
+
+    @Test
+    fun wireCodec_rejectsExtraColumnsErrorsAndDigitLeadingSegments() {
+        val codec = com.example.shizuku.ShizukuWireCodec
+        assertEquals(null, codec.decodeRecord("a\tb\tc", 2))
+        assertEquals(null, codec.decodeRecord("a\tb", 0))
+        assertEquals(null, codec.decodeRecord("ERR:boom\t1", 2))
+        org.junit.Assert.assertFalse(codec.isValidPackageName("com.123.app"))
+        org.junit.Assert.assertFalse(codec.isValidPackageName("com.foo.9bar"))
+        assertTrue(codec.isValidPackageName("com.foo.bar2"))
+    }
 }

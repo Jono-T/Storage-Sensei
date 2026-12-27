@@ -9,7 +9,7 @@ object ShizukuWireCodec {
     const val TRUNCATED_MARKER = "__TRUNCATED__"
     const val ERROR_PREFIX = "ERR:"
 
-    private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
+    private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 
     fun isValidPackageName(pkg: String): Boolean {
         return pkg.length in 3..255 && PACKAGE_NAME_REGEX.matches(pkg)
@@ -73,8 +73,15 @@ object ShizukuWireCodec {
     }
 
     fun decodeRecord(line: String, expectedFields: Int): List<String>? {
-        if (line.isEmpty() || line == TRUNCATED_MARKER || line == EOF_MARKER) return null
-        val raw = line.split('\t', limit = expectedFields)
+        if (expectedFields <= 0 ||
+            line.isEmpty() ||
+            line == TRUNCATED_MARKER ||
+            line == EOF_MARKER ||
+            line.startsWith(ERROR_PREFIX)
+        ) {
+            return null
+        }
+        val raw = line.split('\t')
         if (raw.size != expectedFields) return null
         return raw.map(::unescapeField)
     }

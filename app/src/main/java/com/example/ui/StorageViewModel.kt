@@ -207,6 +207,24 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
     private var scanJob: Job? = null
     private var duplicateJob: Job? = null
     private var quickScanJob: Job? = null
+    private var snapshotWriteJob: Job? = null
+    @Volatile
+    private var pendingSnapshotToSave: StorageScanResult? = null
+    @Volatile
+    private var historyUpdatedLive: Boolean = false
+
+    private fun scheduleSnapshotSave(result: StorageScanResult) {
+        val ctx = getApplication<Application>()
+        pendingSnapshotToSave = result
+        if (snapshotWriteJob?.isActive == true) return
+        snapshotWriteJob = viewModelScope.launch {
+            while (true) {
+                val next = pendingSnapshotToSave ?: break
+                pendingSnapshotToSave = null
+                StoragePersistence.saveSnapshot(ctx, next)
+            }
+        }
+    }
 
     init {
         ShizukuManager.init(application)
@@ -232,21 +250,24 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
             val restored = StoragePersistence.loadLastSnapshot(application)
             val history = StoragePersistence.loadHistory(application)
             _uiState.update { state ->
-                val updatedCached = if (restored != null && state.cachedResults[restored.source.treeUri] == null) {
+                val isStillSaved = restored != null &&
+                    state.savedSources.any { it.treeUri == restored.source.treeUri }
+                val updatedCached = if (isStillSaved && restored != null && state.cachedResults[restored.source.treeUri] == null) {
                     state.cachedResults + (restored.source.treeUri to restored)
                 } else {
                     state.cachedResults
                 }
-                val activeUri = state.activeSourceUri ?: restored?.source?.treeUri
+                val activeUri = state.activeSourceUri ?: if (isStillSaved) restored?.source?.treeUri else null
                 val activeRoot = activeUri?.let { updatedCached[it]?.rootFolderId }
+                val shouldApplyHistory = !historyUpdatedLive && history.isNotEmpty()
                 state.copy(
                     cachedResults = updatedCached,
                     activeSourceUri = activeUri,
                     treemapFolderStack = if (state.treemapFolderStack.isEmpty() && activeRoot != null) listOf(activeRoot) else state.treemapFolderStack,
                     folderStack = if (state.folderStack.isEmpty() && activeRoot != null) listOf(activeRoot) else state.folderStack,
-                    storageHistory = history,
-                    growthSummary7d = StoragePersistence.computeGrowthSummary(history, 7),
-                    growthSummary30d = StoragePersistence.computeGrowthSummary(history, 30),
+                    storageHistory = if (shouldApplyHistory) history else state.storageHistory,
+                    growthSummary7d = if (shouldApplyHistory) StoragePersistence.computeGrowthSummary(history, 7) else state.growthSummary7d,
+                    growthSummary30d = if (shouldApplyHistory) StoragePersistence.computeGrowthSummary(history, 30) else state.growthSummary30d,
                 )
             }
         }
@@ -538,19 +559,24 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(volumes = vols) }
     }
 
-    fun refreshPrimaryStorage() {
+    fun refreshPrimaryStorage(forceRefresh: Boolean = false) {
         viewModelScope.launch {
             _uiState.update { it.copy(isRefreshingPrimary = true) }
             try {
                 val ctx = getApplication<Application>()
                 val scannedUser = _uiState.value.activeResult?.totalBytes ?: 0L
-                val breakdown = SenseiToolsAnalyzer.computePrimaryStorageBreakdown(ctx, scannedUser)
+                val breakdown = SenseiToolsAnalyzer.computePrimaryStorageBreakdown(
+                    context = ctx,
+                    scannedUserBytes = scannedUser,
+                    forceRefresh = forceRefresh,
+                )
                 val updatedHistory = StoragePersistence.recordHistoryPoint(
                     context = ctx,
                     breakdown = breakdown,
                     scanResult = _uiState.value.activeResult,
                     apps = _uiState.value.installedApps,
                 )
+                historyUpdatedLive = true
                 _uiState.update {
                     it.copy(
                         primaryStorage = breakdown,
@@ -888,7 +914,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                 duplicateGroups = updatedDupes,
             )
         }
-        viewModelScope.launch { StoragePersistence.saveSnapshot(ctx, updatedResult) }
+        scheduleSnapshotSave(updatedResult)
     }
 
     fun deleteCorpse(entry: CorpseEntry) {
@@ -1005,11 +1031,11 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun scanAppCaches() {
+    fun scanAppCaches(forceRefresh: Boolean = false) {
         if (_uiState.value.isScanningCaches) return
         _uiState.update { it.copy(isScanningCaches = true) }
         viewModelScope.launch {
-            val found = SenseiToolsAnalyzer.scanAppCaches(getApplication())
+            val found = SenseiToolsAnalyzer.scanAppCaches(getApplication(), forceRefresh = forceRefresh)
             _uiState.update { it.copy(appCaches = found, isScanningCaches = false) }
         }
     }
@@ -1019,8 +1045,8 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
             val ok = ShizukuManager.trimAllCaches()
             if (ok) {
                 _messages.tryEmit("Requested system cache trim via Shizuku.")
-                scanAppCaches()
-                refreshPrimaryStorage()
+                scanAppCaches(forceRefresh = true)
+                refreshPrimaryStorage(forceRefresh = true)
             } else {
                 _messages.tryEmit("Shizuku cache trim failed.")
             }
@@ -1126,11 +1152,11 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun loadInstalledApps() {
+    fun loadInstalledApps(forceRefresh: Boolean = false) {
         if (_uiState.value.isLoadingApps) return
         _uiState.update { it.copy(isLoadingApps = true) }
         viewModelScope.launch {
-            val apps = SenseiToolsAnalyzer.loadInstalledApps(getApplication())
+            val apps = SenseiToolsAnalyzer.loadInstalledApps(getApplication(), forceRefresh = forceRefresh)
             _uiState.update { it.copy(installedApps = apps, isLoadingApps = false) }
         }
     }
@@ -1147,10 +1173,13 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
             val ok = ShizukuManager.uninstallPackage(packageName)
             if (ok) {
                 _uiState.update { state ->
-                    state.copy(installedApps = state.installedApps.filterNot { it.packageName == packageName })
+                    state.copy(
+                        installedApps = state.installedApps.filterNot { it.packageName == packageName },
+                        appCaches = state.appCaches.filterNot { it.packageName == packageName },
+                    )
                 }
                 _messages.tryEmit("Uninstalled $packageName")
-                refreshPrimaryStorage()
+                refreshPrimaryStorage(forceRefresh = true)
             } else {
                 _messages.tryEmit("Could not uninstall $packageName via Shizuku.")
             }
@@ -1195,6 +1224,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         }
 
         scanJob = viewModelScope.launch {
+            val myJob = coroutineContext[Job]
             try {
                 var failureReason: String? = null
                 val result: StorageScanResult? = if (shizukuReady) {
@@ -1204,8 +1234,10 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                             displayName = displayName,
                             isExternal = isExternal,
                         ) { progress ->
-                            _uiState.update { state ->
-                                if (state.scanState is ScanState.Scanning) state.copy(scanState = ScanState.Scanning(progress)) else state
+                            if (scanJob === myJob) {
+                                _uiState.update { state ->
+                                    if (state.scanState is ScanState.Scanning) state.copy(scanState = ScanState.Scanning(progress)) else state
+                                }
                             }
                         }
                     ) {
@@ -1214,8 +1246,10 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                             failureReason = shizukuOutcome.reason
                             if (allFilesReady) {
                                 StorageScanner.scanDirectPath(targetPath, displayName, isExternal) { progress ->
-                                    _uiState.update { state ->
-                                        if (state.scanState is ScanState.Scanning) state.copy(scanState = ScanState.Scanning(progress)) else state
+                                    if (scanJob === myJob) {
+                                        _uiState.update { state ->
+                                            if (state.scanState is ScanState.Scanning) state.copy(scanState = ScanState.Scanning(progress)) else state
+                                        }
                                     }
                                 }
                             } else {
@@ -1225,12 +1259,15 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                     }
                 } else {
                     StorageScanner.scanDirectPath(targetPath, displayName, isExternal) { progress ->
-                        _uiState.update { state ->
-                            if (state.scanState is ScanState.Scanning) state.copy(scanState = ScanState.Scanning(progress)) else state
+                        if (scanJob === myJob) {
+                            _uiState.update { state ->
+                                if (state.scanState is ScanState.Scanning) state.copy(scanState = ScanState.Scanning(progress)) else state
+                            }
                         }
                     }
                 }
 
+                if (scanJob !== myJob) return@launch
                 if (result == null) {
                     val msg = failureReason
                         ?: "Could not read $displayName. Check storage permissions."
@@ -1251,7 +1288,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                 val updatedSources = (_uiState.value.savedSources.filterNot { it.treeUri == keyUri } + result.source)
                     .sortedByDescending { it.lastScannedAt }
                 StorageScanner.saveSources(ctx, updatedSources)
-                viewModelScope.launch { StoragePersistence.saveSnapshot(ctx, result) }
+                scheduleSnapshotSave(result)
 
                 refreshVolumes()
                 duplicateJob?.cancel()
@@ -1260,7 +1297,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                         savedSources = updatedSources,
                         cachedResults = it.cachedResults + (keyUri to result),
                         activeSourceUri = keyUri,
-                        scanDelta = delta ?: it.scanDelta,
+                        scanDelta = delta,
                         treemapFolderStack = listOf(result.rootFolderId),
                         folderStack = listOf(result.rootFolderId),
                         storageContentFolderStack = if (it.storageContentRoute is StorageContentRoute.UserFiles) listOf(result.rootFolderId) else it.storageContentFolderStack,
@@ -1269,20 +1306,27 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                         selectedCategoryDetail = null,
                         scanState = ScanState.Idle,
                         corpses = emptyList(),
+                        corpseStatusMessage = null,
                         junkItems = emptyList(),
                         junkCapReason = null,
                         duplicateGroups = emptyList(),
                         duplicateSkippedCount = 0,
                         duplicateSkippedShizukuCount = 0,
+                        duplicateProgressProcessed = 0,
+                        duplicateProgressTotal = 0,
                         isScanningDuplicates = false,
                     )
                 }
                 refreshPrimaryStorage()
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(scanState = ScanState.Idle) }
+                if (scanJob === myJob) {
+                    _uiState.update { it.copy(scanState = ScanState.Idle) }
+                }
             } catch (e: Exception) {
-                _uiState.update { it.copy(scanState = ScanState.Error(e.message ?: "Scan failed.")) }
-                _messages.tryEmit("Full-phone scan failed: ${e.message ?: "Unknown error"}")
+                if (scanJob === myJob) {
+                    _uiState.update { it.copy(scanState = ScanState.Error(e.message ?: "Scan failed.")) }
+                    _messages.tryEmit("Full-phone scan failed: ${e.message ?: "Unknown error"}")
+                }
             }
         }
     }
@@ -1303,12 +1347,16 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                     selectedTreemapItemId = null,
                     selectedCategoryDetail = null,
                     scanState = ScanState.Idle,
+                    scanDelta = if (sourceChanged) null else it.scanDelta,
                     corpses = if (sourceChanged) emptyList() else it.corpses,
+                    corpseStatusMessage = if (sourceChanged) null else it.corpseStatusMessage,
                     junkItems = if (sourceChanged) emptyList() else it.junkItems,
                     junkCapReason = if (sourceChanged) null else it.junkCapReason,
                     duplicateGroups = if (sourceChanged) emptyList() else it.duplicateGroups,
                     duplicateSkippedCount = if (sourceChanged) 0 else it.duplicateSkippedCount,
                     duplicateSkippedShizukuCount = if (sourceChanged) 0 else it.duplicateSkippedShizukuCount,
+                    duplicateProgressProcessed = if (sourceChanged) 0 else it.duplicateProgressProcessed,
+                    duplicateProgressTotal = if (sourceChanged) 0 else it.duplicateProgressTotal,
                     isScanningDuplicates = if (sourceChanged) false else it.isScanningDuplicates,
                 )
             }
@@ -1386,16 +1434,20 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
         }
 
         scanJob = viewModelScope.launch {
+            val myJob = coroutineContext[Job]
             try {
                 val result = StorageScanner.scanTreeUri(ctx, treeUri) { progress ->
-                    _uiState.update { state ->
-                        if (state.scanState is ScanState.Scanning) {
-                            state.copy(scanState = ScanState.Scanning(progress))
-                        } else {
-                            state
+                    if (scanJob === myJob) {
+                        _uiState.update { state ->
+                            if (state.scanState is ScanState.Scanning) {
+                                state.copy(scanState = ScanState.Scanning(progress))
+                            } else {
+                                state
+                            }
                         }
                     }
                 }
+                if (scanJob !== myJob) return@launch
                 val uriStr = treeUri.toString()
                 val prev = _uiState.value.cachedResults[uriStr]
                 val delta = prev?.let {
@@ -1404,7 +1456,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                 val updatedSources = (_uiState.value.savedSources.filterNot { it.treeUri == uriStr } + result.source)
                     .sortedByDescending { it.lastScannedAt }
                 StorageScanner.saveSources(ctx, updatedSources)
-                viewModelScope.launch { StoragePersistence.saveSnapshot(ctx, result) }
+                scheduleSnapshotSave(result)
 
                 refreshVolumes()
                 duplicateJob?.cancel()
@@ -1413,29 +1465,36 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                         savedSources = updatedSources,
                         cachedResults = it.cachedResults + (uriStr to result),
                         activeSourceUri = uriStr,
-                        scanDelta = delta ?: it.scanDelta,
+                        scanDelta = delta,
                         treemapFolderStack = listOf(result.rootFolderId),
                         folderStack = listOf(result.rootFolderId),
                         selectedTreemapItemId = null,
                         selectedCategoryDetail = null,
                         scanState = ScanState.Idle,
                         corpses = emptyList(),
+                        corpseStatusMessage = null,
                         junkItems = emptyList(),
                         junkCapReason = null,
                         duplicateGroups = emptyList(),
                         duplicateSkippedCount = 0,
                         duplicateSkippedShizukuCount = 0,
+                        duplicateProgressProcessed = 0,
+                        duplicateProgressTotal = 0,
                         isScanningDuplicates = false,
                     )
                 }
                 refreshPrimaryStorage()
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(scanState = ScanState.Idle) }
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(scanState = ScanState.Error(e.message ?: "Could not scan folder."))
+                if (scanJob === myJob) {
+                    _uiState.update { it.copy(scanState = ScanState.Idle) }
                 }
-                _messages.tryEmit("Could not read that folder. Try granting access again.")
+            } catch (e: Exception) {
+                if (scanJob === myJob) {
+                    _uiState.update {
+                        it.copy(scanState = ScanState.Error(e.message ?: "Could not scan folder."))
+                    }
+                    _messages.tryEmit("Could not read that folder. Try granting access again.")
+                }
             }
         }
     }
@@ -1678,7 +1737,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                     if (it.treeUri == activeUri) updatedResult.source else it
                 }
                 StorageScanner.saveSources(ctx, updatedSources)
-                viewModelScope.launch { StoragePersistence.saveSnapshot(ctx, updatedResult) }
+                scheduleSnapshotSave(updatedResult)
                 val updatedDupes = _uiState.value.duplicateGroups.mapNotNull { group ->
                     val left = group.files.filterNot { it.id == file.id }
                     if (left.size >= 2) group.copy(files = left) else null
@@ -1756,7 +1815,7 @@ class StorageViewModel(application: Application) : AndroidViewModel(application)
                         if (it.treeUri == activeUri) updatedResult.source else it
                     }
                     StorageScanner.saveSources(ctx, updatedSources)
-                    viewModelScope.launch { StoragePersistence.saveSnapshot(ctx, updatedResult) }
+                    scheduleSnapshotSave(updatedResult)
                     _uiState.update { state ->
                         val updatedDupes = state.duplicateGroups.mapNotNull { group ->
                             val left = group.files.filterNot { it.id in removedFileIds }

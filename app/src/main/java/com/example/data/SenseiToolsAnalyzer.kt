@@ -190,13 +190,14 @@ object SenseiToolsAnalyzer {
     suspend fun computePrimaryStorageBreakdown(
         context: Context,
         scannedUserBytes: Long,
+        forceRefresh: Boolean = false,
     ): PrimaryStorageBreakdown = withContext(Dispatchers.IO) {
         val (totalBytes, freeBytes) = readPrimaryTotals(context)
         val usedBytes = (totalBytes - freeBytes).coerceAtLeast(0L)
 
         // 1. Best accuracy: Shizuku dumpsys diskstats
         if (ShizukuManager.status.value.isReady) {
-            val stats = ShizukuManager.fetchDiskStats()
+            val stats = ShizukuManager.fetchDiskStats(forceRefresh = forceRefresh)
             if (stats != null && (stats.appSizeBytes > 0L || stats.systemBytes > 0L)) {
                 val mediaAndDownloads = stats.photosBytes + stats.videosBytes + stats.audioBytes + stats.downloadsBytes + stats.otherBytes
                 val appTotals = resolveShizukuAppTotals(stats, usedBytes, mediaAndDownloads)
@@ -722,16 +723,41 @@ object SenseiToolsAnalyzer {
 
     // ---------- AppCleaner ----------
 
-    suspend fun scanAppCaches(context: Context): List<AppCacheItem> = withContext(Dispatchers.IO) {
+    internal fun filterInstalledCandidates(
+        candidates: Collection<String>,
+        installedSet: Set<String>?,
+        isVisibleFallback: (String) -> Boolean,
+    ): Set<String> {
+        val filtered = LinkedHashSet<String>(candidates.size)
+        for (pkg in candidates) {
+            val keep = if (installedSet != null) {
+                pkg in installedSet
+            } else {
+                isVisibleFallback(pkg)
+            }
+            if (keep) filtered.add(pkg)
+        }
+        return filtered
+    }
+
+    suspend fun scanAppCaches(
+        context: Context,
+        forceRefresh: Boolean = false,
+    ): List<AppCacheItem> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val results = mutableListOf<AppCacheItem>()
 
         if (ShizukuManager.status.value.isReady) {
-            val stats = ShizukuManager.fetchDiskStats()
+            val stats = ShizukuManager.fetchDiskStats(forceRefresh = forceRefresh)
             val cacheMap = stats?.packageCacheSizes.orEmpty()
             val extCacheMap = ShizukuManager.listExternalCacheSizes().orEmpty()
+            val installedSet = ShizukuManager.listInstalledPackageSet()
 
-            val allPkgs = (cacheMap.keys + extCacheMap.keys).toSet()
+            val allPkgs = filterInstalledCandidates(
+                candidates = cacheMap.keys + extCacheMap.keys,
+                installedSet = installedSet,
+                isVisibleFallback = { pkg -> runCatching { pm.getApplicationInfo(pkg, 0) }.isSuccess },
+            )
             for (pkg in allPkgs) {
                 val totalCache = cacheMap[pkg] ?: 0L
                 val extCache = extCacheMap[pkg] ?: 0L
@@ -1138,13 +1164,16 @@ object SenseiToolsAnalyzer {
 
     // ---------- AppControl ----------
 
-    suspend fun loadInstalledApps(context: Context): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
+    suspend fun loadInstalledApps(
+        context: Context,
+        forceRefresh: Boolean = false,
+    ): List<InstalledAppInfo> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val visibleApps = runCatching { pm.getInstalledApplications(0) }.getOrDefault(emptyList())
         val visibleByPkg = visibleApps.associateBy { it.packageName }
 
         val diskStats = if (ShizukuManager.status.value.isReady) {
-            ShizukuManager.fetchDiskStats()
+            ShizukuManager.fetchDiskStats(forceRefresh = forceRefresh)
         } else {
             null
         }
@@ -1157,9 +1186,22 @@ object SenseiToolsAnalyzer {
             false
         }
 
+        val installedSet = if (diskStats != null) {
+            ShizukuManager.listInstalledPackageSet()
+        } else {
+            null
+        }
         val allPackages = LinkedHashSet<String>(visibleByPkg.size + (diskStats?.packageNames?.size ?: 0))
         allPackages.addAll(visibleByPkg.keys)
-        diskStats?.packageNames?.let { allPackages.addAll(it) }
+        diskStats?.packageNames?.let { diskPkgs ->
+            allPackages.addAll(
+                filterInstalledCandidates(
+                    candidates = diskPkgs,
+                    installedSet = installedSet,
+                    isVisibleFallback = { pkg -> pkg in visibleByPkg },
+                )
+            )
+        }
 
         val canUseUsageStats = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && hasUsageStatsPermission(context)
         val ssm = if (canUseUsageStats) context.getSystemService(StorageStatsManager::class.java) else null

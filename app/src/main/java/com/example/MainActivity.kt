@@ -165,7 +165,7 @@ private fun StorageSenseiApp(
     val folderListStates = remember { mutableStateMapOf<String, LazyListState>() }
 
     // Refresh Shizuku & Usage Access state on resume; remove observer on dispose to avoid leaks
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.onResumeRefresh()
@@ -236,7 +236,21 @@ private fun StorageSenseiApp(
         if (granted) {
             viewModel.scanWholePhone()
         } else {
-            scope.launch { snackbarHostState.showSnackbar("Storage permission is needed to scan the whole phone.") }
+            val activity = generateSequence(context) { (it as? android.content.ContextWrapper)?.baseContext }
+                .firstOrNull { it is Activity } as? Activity
+            val permanentlyDenied = activity != null &&
+                !androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(
+                    activity,
+                    android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                )
+            scope.launch {
+                val msg = if (permanentlyDenied) {
+                    "Storage permission is disabled. Enable it in App Info settings to scan the whole phone."
+                } else {
+                    "Storage permission is needed to scan the whole phone."
+                }
+                snackbarHostState.showSnackbar(msg)
+            }
         }
     }
 
@@ -291,13 +305,17 @@ private fun StorageSenseiApp(
                 data = Uri.fromParts("package", pkg, null)
             }
             context.startActivity(intent)
+        }.onFailure {
+            scope.launch { snackbarHostState.showSnackbar("Could not open App Info for $pkg.") }
         }
     }
 
     val launchApp: (String) -> Unit = { pkg ->
         val intent = context.packageManager.getLaunchIntentForPackage(pkg)
         if (intent != null) {
-            runCatching { context.startActivity(intent) }
+            runCatching { context.startActivity(intent) }.onFailure {
+                scope.launch { snackbarHostState.showSnackbar("Could not launch $pkg.") }
+            }
         } else {
             scope.launch { snackbarHostState.showSnackbar("Cannot launch $pkg.") }
         }
@@ -310,6 +328,8 @@ private fun StorageSenseiApp(
             runCatching {
                 val intent = Intent(Intent.ACTION_DELETE, Uri.fromParts("package", pkg, null))
                 context.startActivity(intent)
+            }.onFailure {
+                scope.launch { snackbarHostState.showSnackbar("Could not open uninstall prompt for $pkg.") }
             }
         }
     }
@@ -524,7 +544,7 @@ private fun StorageSenseiApp(
                                 shizukuReady = uiState.shizukuStatus.isReady,
                                 hasUsageAccess = uiState.hasUsageAccess,
                                 onBack = { viewModel.closeTool() },
-                                onScan = viewModel::scanAppCaches,
+                                onScan = { viewModel.scanAppCaches(forceRefresh = true) },
                                 onConnectShizuku = { ShizukuManager.requestPermissionOrConnect(context) },
                                 onOpenUsageAccess = openUsageAccess,
                                 onTrimAllCaches = viewModel::trimAllCaches,
@@ -554,7 +574,7 @@ private fun StorageSenseiApp(
                                 isLoading = uiState.isLoadingApps,
                                 shizukuReady = uiState.shizukuStatus.isReady,
                                 onBack = { viewModel.closeTool() },
-                                onRefresh = viewModel::loadInstalledApps,
+                                onRefresh = { viewModel.loadInstalledApps(forceRefresh = true) },
                                 onLaunchApp = launchApp,
                                 onOpenAppInfo = openAppInfo,
                                 onForceStop = viewModel::forceStopApp,
@@ -578,8 +598,8 @@ private fun StorageSenseiApp(
                             onBack = { viewModel.navigateBackStorageContent() },
                             onRefresh = {
                                 when (contentRoute) {
-                                    StorageContentRoute.Root -> viewModel.refreshPrimaryStorage()
-                                    StorageContentRoute.Apps -> viewModel.loadInstalledApps()
+                                    StorageContentRoute.Root -> viewModel.refreshPrimaryStorage(forceRefresh = true)
+                                    StorageContentRoute.Apps -> viewModel.loadInstalledApps(forceRefresh = true)
                                     is StorageContentRoute.UserFiles -> {
                                         if (uiState.activeResult != null) viewModel.rescanActiveSource()
                                         else requestFullPhoneAccess(null)
@@ -643,7 +663,7 @@ private fun StorageSenseiApp(
                                     onOpenUsageAccess = openUsageAccess,
                                     onScanWholePhone = { requestFullPhoneAccess(null) },
                                     onRefreshPrimary = {
-                                        viewModel.refreshPrimaryStorage()
+                                        viewModel.refreshPrimaryStorage(forceRefresh = true)
                                         if (uiState.hasAllFilesAccess || uiState.shizukuStatus.isReady) {
                                             viewModel.scanWholePhone()
                                         }
